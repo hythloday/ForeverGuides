@@ -136,6 +136,14 @@ DEATH_SKIP_MAX_LEVEL = 10
 DEATH_SKIP_OVERHEAD_SEC = 25.0      # Pull mobs + die + release + Spirit Healer res
 DEATH_SKIP_MIN_SAVINGS_SEC = 15.0   # Only take a death-skip if it saves at least 15s vs walking
 
+# Realistic wall-clock multipliers used to evaluate timed-quest deadlines.
+# Relative routing weights (45s camp, 2s NPC, straight-line Euclidean yards) deliberately
+# compress combat/terrain time; these factors project them onto real Classic play time.
+TIMED_QUEST_BUDGET_FACTOR = 0.85    # 15% safety margin for respawns/terrain/variance
+TIMED_TRAVEL_CLOCK_MULT = 1.30      # Roads, hills, water, and indoor paths vs Euclidean
+TIMED_CAMP_CLOCK_MULT = 3.5         # ~158s realistic wall-clock per base 45s camp
+TIMED_NPC_CLOCK_MULT = 4.0          # ~8s realistic interaction per 2s NPC node
+
 
 @dataclass(frozen=True)
 class EventNode:
@@ -155,6 +163,8 @@ class EventNode:
     vendor_item: dict[str, Any] | None = None
     obj_indices: tuple[int, ...] | None = None
     multi_point_object: bool = False
+    time_limit_sec: int | None = None
+    stay_alive: bool = False
 
 
 @dataclass
@@ -192,6 +202,56 @@ class QuestGraph:
     # Parallel to hub_centers: canonical name & HubOverride when matched from hub_overrides.json
     hub_names: list[str | None] = field(default_factory=list)
     hub_overrides: list[HubOverride | None] = field(default_factory=list)
+    # Compact timed-quest & STAY_ALIVE lookup arrays (parallel to nodes) for O(1) solver checks
+    has_timed_quests: bool = False
+    has_stay_alive: bool = False
+    num_timed_quests: int = 0
+    node_timed_slot: tuple[int, ...] = ()
+    node_time_limit: tuple[float, ...] = ()
+    node_stay_alive_delta: tuple[int, ...] = ()
+
+
+def _build_timing_arrays(
+    nodes: list[EventNode],
+) -> tuple[bool, bool, int, tuple[int, ...], tuple[float, ...], tuple[int, ...]]:
+    """Precompute dense per-node timing & stay-alive arrays for zero-dict hot-path evaluation."""
+    timed_qids = sorted(
+        {nd.quest_id for nd in nodes if nd.time_limit_sec is not None and nd.time_limit_sec > 0}
+    )
+    slot_by_qid = {qid: idx for idx, qid in enumerate(timed_qids)}
+    slots: list[int] = []
+    limits: list[float] = []
+    sa_deltas: list[int] = []
+    has_sa = False
+
+    for nd in nodes:
+        slot = slot_by_qid.get(nd.quest_id, -1)
+        slots.append(slot)
+        if slot >= 0 and nd.time_limit_sec is not None:
+            limits.append(float(nd.time_limit_sec) * TIMED_QUEST_BUDGET_FACTOR)
+        else:
+            limits.append(0.0)
+
+        if nd.stay_alive:
+            if nd.kind in ("accept", "item_accept"):
+                sa_deltas.append(1)
+                has_sa = True
+            elif nd.kind == "turnin":
+                sa_deltas.append(-1)
+                has_sa = True
+            else:
+                sa_deltas.append(0)
+        else:
+            sa_deltas.append(0)
+
+    return (
+        bool(timed_qids),
+        has_sa,
+        len(timed_qids),
+        tuple(slots),
+        tuple(limits),
+        tuple(sa_deltas),
+    )
 
 
 def yard_distance(
@@ -562,6 +622,7 @@ def build_quest_graph(
     vendor_nodes_by_quest: dict[int, list[int]] = defaultdict(list)
 
     for idx, ev in enumerate(raw_events):
+        q_ref = active_quests[ev["quest_id"]]
         node = EventNode(
             idx=idx,
             kind=ev["kind"],
@@ -579,6 +640,8 @@ def build_quest_graph(
             vendor_item=ev["vendor_item"],
             obj_indices=ev.get("obj_indices"),
             multi_point_object=ev.get("multi_point_object", False),
+            time_limit_sec=getattr(q_ref, "time_limit_sec", None),
+            stay_alive=bool(getattr(q_ref, "stay_alive", False)),
         )
         nodes.append(node)
         if ev["kind"] == "vendor":
@@ -762,6 +825,15 @@ def build_quest_graph(
                 death_skip_yards[i][j] = d_after_res
                 death_skip_time[i][j] = DEATH_SKIP_OVERHEAD_SEC + (d_after_res / RUN_SPEED_YDS_PER_SEC)
 
+    (
+        has_timed_quests,
+        has_stay_alive,
+        num_timed_quests,
+        node_timed_slot,
+        node_time_limit,
+        node_stay_alive_delta,
+    ) = _build_timing_arrays(nodes)
+
     return QuestGraph(
         map_id=map_id,
         world_size=world_size,
@@ -784,6 +856,12 @@ def build_quest_graph(
         death_skip_yards=death_skip_yards,
         hub_names=hub_names,
         hub_overrides=hub_ov_list,
+        has_timed_quests=has_timed_quests,
+        has_stay_alive=has_stay_alive,
+        num_timed_quests=num_timed_quests,
+        node_timed_slot=node_timed_slot,
+        node_time_limit=node_time_limit,
+        node_stay_alive_delta=node_stay_alive_delta,
     )
 
 
@@ -1030,6 +1108,7 @@ def build_multi_zone_graph(
     vendor_nodes_by_quest: dict[int, list[int]] = defaultdict(list)
 
     for idx, ev in enumerate(raw_events):
+        q_ref = active_quests[ev["quest_id"]]
         node = EventNode(
             idx=idx,
             kind=ev["kind"],
@@ -1047,6 +1126,8 @@ def build_multi_zone_graph(
             vendor_item=ev["vendor_item"],
             obj_indices=ev.get("obj_indices"),
             multi_point_object=ev.get("multi_point_object", False),
+            time_limit_sec=getattr(q_ref, "time_limit_sec", None),
+            stay_alive=bool(getattr(q_ref, "stay_alive", False)),
         )
         nodes.append(node)
         if ev["kind"] == "vendor":
@@ -1250,6 +1331,15 @@ def build_multi_zone_graph(
                 death_skip_yards[i][j] = d_after_res
                 death_skip_time[i][j] = DEATH_SKIP_OVERHEAD_SEC + (d_after_res / RUN_SPEED_YDS_PER_SEC)
 
+    (
+        has_timed_quests,
+        has_stay_alive,
+        num_timed_quests,
+        node_timed_slot,
+        node_time_limit,
+        node_stay_alive_delta,
+    ) = _build_timing_arrays(nodes)
+
     return QuestGraph(
         map_id=primary_map_id,
         world_size=primary_world_size,
@@ -1272,4 +1362,10 @@ def build_multi_zone_graph(
         death_skip_yards=death_skip_yards,
         hub_names=hub_names,
         hub_overrides=hub_ov_list,
+        has_timed_quests=has_timed_quests,
+        has_stay_alive=has_stay_alive,
+        num_timed_quests=num_timed_quests,
+        node_timed_slot=node_timed_slot,
+        node_time_limit=node_time_limit,
+        node_stay_alive_delta=node_stay_alive_delta,
     )

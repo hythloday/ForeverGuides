@@ -1,0 +1,105 @@
+{
+  "_comment": "Curated WoW Classic / Forever timed quests and stay-alive metadata (questId -> {limitSec, stayAlive?, name, note}). QuestieDB does not expose quest_template.LimitTime; quests absent from this file still fall back to objectives_text parsing and quest_flags & 1 (STAY_ALIVE).",
+  "257": {
+    "name": "A Hunter's Boast",
+    "limitSec": 900,
+    "note": "Kill 6 Mountain Buzzards and return to Daryl the Youngling within 15 minutes."
+  },
+  "258": {
+    "name": "A Hunter's Challenge",
+    "limitSec": 720,
+    "note": "Kill 5 Elder Mountain Boars and return to Daryl the Youngling within 12 minutes."
+  },
+  "647": {
+    "name": "MacKreel's Moonshine",
+    "limitSec": 900,
+    "stayAlive": true,
+    "note": "15-minute delivery from Wetlands to Southshore; fails on death."
+  },
+  "654": {
+    "name": "Tanaris Field Sampling",
+    "limitSec": 7200,
+    "note": "2-hour testing kit timer in Tanaris."
+  },
+  "853": {
+    "name": "Apothecary Zamah",
+    "limitSec": 2700,
+    "note": "45-minute delivery from The Barrens to Thunder Bluff."
+  },
+  "924": {
+    "name": "The Demon Seed",
+    "limitSec": 1800,
+    "note": "30-minute timer on Flawed Power Stone in Durotar."
+  },
+  "1395": {
+    "name": "Supplies for Nethergarde",
+    "limitSec": 600,
+    "note": "10-minute delivery from Darkshire to Nethergarde Keep."
+  },
+  "1699": {
+    "name": "The Rethban Gauntlet",
+    "limitSec": 300,
+    "stayAlive": true,
+    "note": "5-minute exploration run in Redridge; fails on death/release."
+  },
+  "1957": {
+    "name": "Mana Surges",
+    "limitSec": 900,
+    "note": "15-minute kill timer in Dustwallow Marsh."
+  },
+  "2863": {
+    "name": "Alpha Strike",
+    "limitSec": 3600,
+    "note": "1-hour kill timer in Feralas."
+  },
+  "2969": {
+    "name": "Freedom for All Creatures",
+    "limitSec": 360,
+    "note": "6-minute escort/rescue event in Feralas."
+  },
+  "3364": {
+    "name": "Scalding Mornbrew Delivery",
+    "limitSec": 300,
+    "note": "5-minute delivery from Nori Pridedrift to Durnan Furcutter in Anvilmar."
+  },
+  "3522": {
+    "name": "Iverron's Antidote",
+    "limitSec": 300,
+    "note": "5-minute delivery in Shadowglen (Teldrassil)."
+  },
+  "3843": {
+    "name": "The Newest Member of the Family",
+    "limitSec": 3600,
+    "note": "1-hour delivery from Feralas to The Hinterlands."
+  },
+  "6022": {
+    "name": "To Kill With Purpose",
+    "limitSec": 600,
+    "note": "10-minute Living Rot timer in Eastern Plaguelands."
+  },
+  "8730": {
+    "name": "Nefarius's Corruption",
+    "limitSec": 18000,
+    "note": "5-hour Blackwing Lair raid timer."
+  },
+  "95753": {
+    "name": "Challenge of the Desert Wolf",
+    "limitSec": 300,
+    "note": "Timed run in Tanaris."
+  },
+  "95805": {
+    "name": "Grace of An'she and Mu'sha",
+    "limitSec": 600,
+    "note": "10-minute delivery in Mulgore."
+  },
+  "97257": {
+    "name": "Call of Fire",
+    "limitSec": 300,
+    "note": "Timed Eternal Flame delivery on Zephras Isle."
+  },
+  "97891": {
+    "name": "Prompt Potion Runner",
+    "limitSec": 300,
+    "note": "Timed Unstable Potion delivery in Undercity."
+  }
+}

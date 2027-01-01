@@ -18,6 +18,7 @@ from graph import (
 )
 from hubs import hub_matches_point
 from solver import XP_TO_LEVEL, partition_logical_stops
+from timed_quests import format_duration
 
 
 def is_optional_item_accept(q: Any) -> bool:
@@ -194,6 +195,9 @@ def lower_tour_to_guide(
                 last_combat_pos = k
                 break
     prev_node_idx = -1
+    active_stay_alive = 0
+    has_sa = graph.has_stay_alive
+    sa_delta = graph.node_stay_alive_delta
 
     for st_start, st_end in stops:
         slice_idxs = tour[st_start : st_end + 1]
@@ -202,10 +206,12 @@ def lower_tour_to_guide(
 
         # Check if the optimal transition from the previous stop used a death-skip edge:
         # Allowed at level <= 10 (no Rez Sickness) OR at any level when no combat follows in the zone.
+        # Never allowed while a STAY_ALIVE (fail-on-death) quest is active.
         no_combat_follows = (not has_later_combat) and (st_start > last_combat_pos)
         if (
             prev_node_idx != -1
             and graph.graveyards
+            and active_stay_alive == 0
             and (sim_level <= DEATH_SKIP_MAX_LEVEL or no_combat_follows)
             and graph.death_skip_gy[prev_node_idx] != -1
         ):
@@ -399,12 +405,31 @@ def lower_tour_to_guide(
                     last_trained_even = cur_even
 
             title_label = hub_name or hub_label
-            steps.append({
+            hub_step: dict[str, Any] = {
                 "id": next_step_id(),
                 "title": f"Hub: {title_label}" if title_label else "Quest Hub",
                 "waypoint": {"mapId": map_id, "x": cx, "y": cy},
                 "tasks": tasks,
-            })
+            }
+            timed_notes: list[str] = []
+            sa_notes: list[str] = []
+            for u in slice_idxs:
+                nd = nodes[u]
+                if nd.kind == "accept":
+                    q = quests[nd.quest_id]
+                    if nd.time_limit_sec:
+                        suffix = ", fails on death" if nd.stay_alive else ""
+                        timed_notes.append(f"[{q.name}] ({format_duration(nd.time_limit_sec)}{suffix})")
+                    elif nd.stay_alive:
+                        sa_notes.append(f"[{q.name}]")
+            note_parts: list[str] = []
+            if timed_notes:
+                note_parts.append(f"Timed: {', '.join(timed_notes)} — complete promptly after accepting.")
+            if sa_notes:
+                note_parts.append(f"Do not die/release spirit while {', '.join(sa_notes)} is active.")
+            if note_parts:
+                hub_step["note"] = " ".join(note_parts)
+            steps.append(hub_step)
 
         else:
             # --- Camp / Item-Accept Step (single or merged) ---
@@ -533,6 +558,9 @@ def lower_tour_to_guide(
                 step_dict["waypoint"] = wp
             steps.append(step_dict)
 
+        if has_sa:
+            for u in slice_idxs:
+                active_stay_alive += sa_delta[u]
         prev_node_idx = slice_idxs[-1]
 
     if trailing_step is not None:

@@ -210,18 +210,21 @@ class FixtureDB:
         required_classes: int = 0,
         required_skill_id: int | None = None,
         required_skill_value: int | None = None,
+        quest_flags: int = 0,
+        objectives_text_json: str | None = None,
     ) -> None:
         self.conn.execute(
             """
             INSERT INTO quests (
                 id, name, required_level, quest_level, required_races, required_classes,
-                faction, zone_or_sort, ui_map_id, special_flags, breadcrumb_for_quest_id, xp,
-                required_skill_id, required_skill_value
-            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                faction, zone_or_sort, ui_map_id, quest_flags, special_flags, breadcrumb_for_quest_id, xp,
+                required_skill_id, required_skill_value, objectives_text_json
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
             """,
             (
                 quest_id, name, required_level, quest_level, required_classes, faction, zone_or_sort,
-                ui_map_id, breadcrumb_for, xp, required_skill_id, required_skill_value,
+                ui_map_id, quest_flags, breadcrumb_for, xp, required_skill_id, required_skill_value,
+                objectives_text_json,
             ),
         )
         for stype, eid in starters:
@@ -1577,6 +1580,212 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
                 f"{solver_name}: q=3361 must not merge with q=182 kill camp, got {complete_qids}",
             )
         db.conn.close()
+
+    def test_timed_quest_metadata_resolution(self) -> None:
+        """Timed quest overrides, text fallback parsing, false-positive guards, and STAY_ALIVE flags."""
+        import timed_quests
+
+        # Curated overrides
+        self.assertEqual(timed_quests.resolve_quest_timing(3364, 0, None), (300, False))
+        self.assertEqual(timed_quests.resolve_quest_timing(257, 8, None), (900, False))
+        self.assertEqual(timed_quests.resolve_quest_timing(258, 8, None), (720, False))
+        self.assertEqual(timed_quests.resolve_quest_timing(647, 1, None), (900, True))
+
+        # Text fallback parsing (numeric + spelled-out words + hours)
+        self.assertEqual(
+            timed_quests.resolve_quest_timing(99901, 0, '["Kill 6 Boars within 15 minutes."]'),
+            (900, False),
+        )
+        self.assertEqual(
+            timed_quests.resolve_quest_timing(99902, 0, '["Deliver the soup before it gets cold in five minutes!"]'),
+            (300, False),
+        )
+        self.assertEqual(
+            timed_quests.resolve_quest_timing(99903, 0, '["Return to the hunter within one hour."]'),
+            (3600, False),
+        )
+        self.assertEqual(
+            timed_quests.resolve_quest_timing(99904, 1, '["Protect the villager without dying."]'),
+            (None, True),
+        )
+
+        # False positives must NOT trigger timers
+        for non_timed_text in (
+            '["Remy \\"Two Times\\" wants you to speak with Marshal Dughan."]',
+            '["Provide Blightcaller with 50 gold for his time."]',
+            '["Gather Expired Poison for Innkeeper Zizplink."]',
+            '["Kill Grik\'nir the Cold and retrieve his journal."]',
+        ):
+            limit_sec, stay_alive = timed_quests.resolve_quest_timing(99999, 0, non_timed_text)
+            self.assertIsNone(limit_sec, f"Unexpected timer parsed from {non_timed_text}")
+            self.assertFalse(stay_alive)
+
+    def test_timed_delivery_avoids_combat_detour(self) -> None:
+        """A tight 5-minute delivery (e.g. Scalding Mornbrew) must not detour through a multi-quest combat cave."""
+        DUN_MOROGH_MAP_ID = 1426
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "timed_delivery.sqlite")
+
+        # Real Coldridge Valley geometry: Anvilmar (north), Grelin/Nori camp (south), Troll Cave (further south)
+        db.add_npc(836, "Durnan Furcutter", [(DUN_MOROGH_MAP_ID, 0.2877, 0.6637)], friendly="A", area_id=1)
+        db.add_npc(12738, "Nori Pridedrift", [(DUN_MOROGH_MAP_ID, 0.2498, 0.7596)], friendly="A", area_id=1)
+        db.add_npc(786, "Grelin Whitebeard", [(DUN_MOROGH_MAP_ID, 0.2505, 0.7570)], friendly="A", area_id=1)
+        db.add_npc(706, "Frostmane Troll Whelp", [(DUN_MOROGH_MAP_ID, 0.2630, 0.7960)], friendly=None, area_id=1)
+        db.add_npc(808, "Grik'nir the Cold", [(DUN_MOROGH_MAP_ID, 0.3050, 0.8010)], friendly=None, area_id=1)
+
+        # Two cave combat quests between Grelin and Anvilmar
+        db.add_quest(
+            1599, "Beginnings", ui_map_id=DUN_MOROGH_MAP_ID, zone_or_sort=1,
+            required_level=1, quest_level=4, xp=360,
+            starters=[("npc", 836)], finishers=[("npc", 836)],
+            objectives=[("creature", 706, "Collect Feather Charm")],
+        )
+        db.add_quest(
+            218, "The Stolen Journal", ui_map_id=DUN_MOROGH_MAP_ID, zone_or_sort=1,
+            required_level=1, quest_level=5, xp=450,
+            starters=[("npc", 786)], finishers=[("npc", 786)],
+            objectives=[("creature", 808, "Kill Grik'nir the Cold")],
+        )
+        # Timed 5-minute delivery from Nori Pridedrift -> Durnan Furcutter
+        db.add_quest(
+            3364, "Scalding Mornbrew Delivery", ui_map_id=DUN_MOROGH_MAP_ID, zone_or_sort=1,
+            required_level=4, quest_level=5, xp=225,
+            starters=[("npc", 12738)], finishers=[("npc", 836)],
+            objectives_text_json='["Take a Scalding Mornbrew to Durnan Furcutter inside Anvilmar before it gets cold in five minutes!"]',
+        )
+        db.close()
+
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=DUN_MOROGH_MAP_ID,
+            faction="Alliance",
+            race="Gnome",
+            min_level=1,
+            max_level=10,
+            guide_id="timed_delivery_sop",
+            title="Timed Delivery SOP",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        pos = task_positions(guide)
+        acc_idx, _ = pos[("accept", 3364)]
+        trn_idx, _ = pos[("turnin", 3364)]
+        self.assertLess(acc_idx, trn_idx)
+
+        # No combat ("complete") steps may occur between accepting and turning in the 5-minute delivery
+        between_types = [
+            t["type"]
+            for s in guide["steps"][acc_idx + 1 : trn_idx]
+            for t in s["tasks"]
+        ]
+        self.assertNotIn("complete", between_types)
+
+        # Accept hub step carries a player-facing timed-quest note
+        acc_note = guide["steps"][acc_idx].get("note", "")
+        self.assertIn("Scalding Mornbrew Delivery", acc_note)
+        self.assertIn("5 min", acc_note)
+
+    def test_timed_combat_quest_avoids_long_detour(self) -> None:
+        """A timed combat quest (e.g. A Hunter's Challenge, 12m) must not detour across distant unrelated camps."""
+        LOCH_MODAN_MAP_ID = 1432
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "timed_combat.sqlite")
+
+        # Farstrider Lodge (east), Boars (central-east), Bingles & distant islands (west/north)
+        db.add_npc(1187, "Daryl the Youngling", [(LOCH_MODAN_MAP_ID, 0.8347, 0.6546)], friendly="A", area_id=38)
+        db.add_npc(6577, "Bingles Blastenheimer", [(LOCH_MODAN_MAP_ID, 0.6350, 0.4780)], friendly="A", area_id=38)
+        db.add_npc(1192, "Elder Mountain Boar", [(LOCH_MODAN_MAP_ID, 0.6640, 0.4035)], friendly=None, area_id=38)
+        db.add_npc(2001, "Distant Island Mob 1", [(LOCH_MODAN_MAP_ID, 0.4800, 0.3000)], friendly=None, area_id=38)
+        db.add_npc(2002, "Distant Island Mob 2", [(LOCH_MODAN_MAP_ID, 0.4200, 0.5500)], friendly=None, area_id=38)
+        db.add_npc(2003, "Distant Island Mob 3", [(LOCH_MODAN_MAP_ID, 0.3500, 0.2500)], friendly=None, area_id=38)
+
+        # Timed 12-minute combat quest at Farstrider Lodge
+        db.add_quest(
+            258, "A Hunter's Challenge", ui_map_id=LOCH_MODAN_MAP_ID, zone_or_sort=38,
+            required_level=11, quest_level=15, xp=950,
+            starters=[("npc", 1187)], finishers=[("npc", 1187)],
+            objectives=[("creature", 1192, "Kill Elder Mountain Boar")],
+            objectives_text_json='["Kill 5 Elder Mountain Boars and return to Daryl the Youngling in the Farstrider Lodge within 12 minutes."]',
+        )
+        # Several distant untimed quests that would blow the 12-minute timer if sandwiched inside 258
+        for qid, mob_id, qname in (
+            (2038, 2001, "Island Run 1"),
+            (2039, 2002, "Island Run 2"),
+            (2040, 2003, "Island Run 3"),
+        ):
+            db.add_quest(
+                qid, qname, ui_map_id=LOCH_MODAN_MAP_ID, zone_or_sort=38,
+                required_level=11, quest_level=14, xp=800,
+                starters=[("npc", 6577)], finishers=[("npc", 6577)],
+                objectives=[("creature", mob_id, f"Kill Mob {mob_id}")],
+            )
+        db.close()
+
+        conn = sqlite3.connect(str(db.path))
+        quests = compiler.load_zone_quests(conn, LOCH_MODAN_MAP_ID, "Alliance", None, 10, 16)
+        conn.close()
+        graph = compiler.build_quest_graph(quests, LOCH_MODAN_MAP_ID)
+        self.assertTrue(graph.has_timed_quests)
+        tour, metrics = compiler.solve_zone_sop(graph, start_level=12)
+        self.assertEqual(metrics.timed_overflows, 0)
+        self.assertEqual(metrics.timed_penalty, 0.0)
+
+    def test_stay_alive_quest_forbids_death_skip_while_active(self) -> None:
+        """A STAY_ALIVE (quest_flags & 1) quest must block Spirit Healer death-skips while active."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+
+        def compile_with_flags(q_flags: int) -> dict[str, Any]:
+            db = FixtureDB(Path(tmpdir.name) / f"sa_{q_flags}.sqlite")
+            # Hub right next to Spirit Healer; combat camp very far away -> death-skip saves huge walk time
+            db.add_npc(6491, "Spirit Healer", [(WESTFALL_MAP_ID, 0.50, 0.50)], friendly="AH")
+            db.add_npc(100, "Quest Giver", [(WESTFALL_MAP_ID, 0.51, 0.50)], friendly="A")
+            db.add_npc(200, "Far Mob", [(WESTFALL_MAP_ID, 0.10, 0.10)], friendly=None)
+            db.add_quest(
+                647, "MacKreel's Test", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+                required_level=1, quest_level=5, xp=500,
+                starters=[("npc", 100)], finishers=[("npc", 100)],
+                objectives=[("creature", 200, "Kill Far Mob")],
+                quest_flags=q_flags,
+            )
+            db.close()
+            # Use quest ID 99647 (not in timed_quests.json) so ONLY quest_flags controls stay_alive
+            conn = sqlite3.connect(str(db.path))
+            conn.execute("UPDATE quests SET id = 99647 WHERE id = 647")
+            conn.execute("UPDATE quest_starters SET quest_id = 99647 WHERE quest_id = 647")
+            conn.execute("UPDATE quest_finishers SET quest_id = 99647 WHERE quest_id = 647")
+            conn.execute("UPDATE quest_objectives SET quest_id = 99647 WHERE quest_id = 647")
+            conn.commit()
+            conn.close()
+            return compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=5,
+                max_level=10,
+                guide_id=f"sa_test_{q_flags}",
+                title=f"Stay Alive {q_flags}",
+                accumulate_dungeons=False,
+                include_cross_zone_pickups=False,
+                include_foreign_zone_objectives=False,
+                solver="sop",
+                allow_death_skips=True,
+            )
+
+        g_normal = compile_with_flags(0)
+        g_stay_alive = compile_with_flags(1)
+
+        normal_ds = [s for s in g_normal["steps"] if s["title"] == "Death-Skip to Graveyard"]
+        sa_ds = [s for s in g_stay_alive["steps"] if s["title"] == "Death-Skip to Graveyard"]
+
+        self.assertEqual(len(normal_ds), 1, "Expected death-skip when STAY_ALIVE is not set")
+        self.assertEqual(len(sa_ds), 0, "Death-skip must be forbidden while STAY_ALIVE quest is active")
+        self.assertIn("Do not die", g_stay_alive["steps"][0].get("note", ""))
 
 
 if __name__ == "__main__":

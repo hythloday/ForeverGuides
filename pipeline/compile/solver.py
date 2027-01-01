@@ -17,6 +17,9 @@ from dataclasses import dataclass
 from graph import (
     DEATH_SKIP_MAX_LEVEL,
     DEATH_SKIP_MIN_SAVINGS_SEC,
+    TIMED_CAMP_CLOCK_MULT,
+    TIMED_NPC_CLOCK_MULT,
+    TIMED_TRAVEL_CLOCK_MULT,
     QuestGraph,
     zone_transit_time,
 )
@@ -42,6 +45,8 @@ REQ_LEVEL_PENALTY_SEC = 400.0     # Per level below (req_level - 1) on accept
 CAMP_DIFFICULTY_PENALTY_SEC = 55.0  # Per level above (sim_level + 2) on camp
 QUEST_LOG_CAP = 20
 QUEST_LOG_PENALTY_SEC = 500.0     # Per quest over cap
+TIMED_OVERFLOW_BASE_PENALTY_SEC = 1000.0  # Fixed cliff penalty when a timed quest exceeds its budget
+TIMED_OVERFLOW_PER_SEC = 5.0      # Smooth gradient per second of timer overflow
 
 
 @dataclass(frozen=True)
@@ -56,6 +61,8 @@ class TourMetrics:
     level_penalty: float
     log_penalty: float
     final_level: int
+    timed_penalty: float = 0.0
+    timed_overflows: int = 0
 
 
 def is_tour_feasible(graph: QuestGraph, tour: list[int]) -> bool:
@@ -94,6 +101,11 @@ def evaluate_tour(
     ds_time = graph.death_skip_time
     ds_yards = graph.death_skip_yards
     has_gy = bool(graph.graveyards)
+    has_timed = graph.has_timed_quests
+    has_sa = graph.has_stay_alive
+    timed_slot = graph.node_timed_slot
+    time_limit = graph.node_time_limit
+    sa_delta = graph.node_stay_alive_delta
     last_combat_pos = -1
     if has_gy:
         for k in range(len(tour) - 1, -1, -1):
@@ -111,10 +123,15 @@ def evaluate_tour(
     death_skips = 0
     level_penalty = 0.0
     log_penalty = 0.0
+    timed_penalty = 0.0
+    timed_overflows = 0
 
     sim_level = start_level
     sim_xp = 0
     active_quests = 0
+    active_stay_alive = 0
+    sim_clock = 0.0
+    timed_start = [-1.0] * graph.num_timed_quests if has_timed else []
 
     prev_idx = -1
     cur_hub: int | None = None
@@ -122,6 +139,7 @@ def evaluate_tour(
 
     for idx, u in enumerate(tour):
         nd = nodes[u]
+        step_travel = 0.0
 
         # 1. Travel & grouping (hubs and overlapping camps)
         if nd.hub_id is not None:
@@ -135,25 +153,32 @@ def evaluate_tour(
                     walk_t = travel_mat[prev_idx][u]
                     if (
                         has_gy
+                        and active_stay_alive == 0
                         and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
                         and ds_gy[prev_idx] != -1
                         and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
                     ):
-                        travel_sec += ds_time[prev_idx][u]
+                        step_travel = ds_time[prev_idx][u]
+                        travel_sec += step_travel
                         travel_yards += ds_yards[prev_idx][u]
                         death_skips += 1
                     else:
-                        travel_sec += walk_t
+                        step_travel = walk_t
+                        travel_sec += step_travel
                         travel_yards += yard_mat[prev_idx][u]
                 cur_hub = nd.hub_id
-            work_sec += nd.work_time
+            step_work = nd.work_time
+            work_sec += step_work
+            if has_timed:
+                sim_clock += step_travel * TIMED_TRAVEL_CLOCK_MULT + step_work * TIMED_NPC_CLOCK_MULT
         else:
             cur_hub = None
             # Check if this camp/item_accept overlaps the current consecutive camp group
             if cur_camp_group and any(u in overlaps[m] for m in cur_camp_group):
                 cur_camp_group.append(u)
                 # Overlapping camp: zero extra travel, discounted combat time
-                work_sec += nd.work_time * CAMP_OVERLAP_WORK_MULT
+                step_work = nd.work_time * CAMP_OVERLAP_WORK_MULT
+                work_sec += step_work
             else:
                 if len(cur_camp_group) > 1:
                     merged_camp_steps += 1
@@ -162,21 +187,42 @@ def evaluate_tour(
                     walk_t = travel_mat[prev_idx][u]
                     if (
                         has_gy
+                        and active_stay_alive == 0
                         and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
                         and ds_gy[prev_idx] != -1
                         and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
                     ):
-                        travel_sec += ds_time[prev_idx][u]
+                        step_travel = ds_time[prev_idx][u]
+                        travel_sec += step_travel
                         travel_yards += ds_yards[prev_idx][u]
                         death_skips += 1
                     else:
-                        travel_sec += walk_t
+                        step_travel = walk_t
+                        travel_sec += step_travel
                         travel_yards += yard_mat[prev_idx][u]
-                work_sec += nd.work_time
+                step_work = nd.work_time
+                work_sec += step_work
+            if has_timed:
+                sim_clock += step_travel * TIMED_TRAVEL_CLOCK_MULT + step_work * TIMED_CAMP_CLOCK_MULT
 
         prev_idx = u
 
-        # 2. Level & quest-log state simulation
+        # 2. Timed quest deadlines & STAY_ALIVE tracking
+        if has_timed:
+            slot = timed_slot[u]
+            if slot >= 0:
+                if nd.kind in ("accept", "item_accept"):
+                    timed_start[slot] = sim_clock
+                elif nd.kind == "turnin" and timed_start[slot] >= 0.0:
+                    elapsed = sim_clock - timed_start[slot]
+                    budget = time_limit[u]
+                    if elapsed > budget:
+                        timed_overflows += 1
+                        timed_penalty += TIMED_OVERFLOW_BASE_PENALTY_SEC + (elapsed - budget) * TIMED_OVERFLOW_PER_SEC
+        if has_sa:
+            active_stay_alive += sa_delta[u]
+
+        # 3. Level & quest-log state simulation
         if nd.kind in ("accept", "item_accept"):
             if nd.req_level > sim_level + 1:
                 level_penalty += (nd.req_level - sim_level - 1) * REQ_LEVEL_PENALTY_SEC
@@ -205,6 +251,7 @@ def evaluate_tour(
         + hub_visits * HUB_VISIT_OVERHEAD_SEC
         + level_penalty
         + log_penalty
+        + timed_penalty
     )
     return TourMetrics(
         total_cost=total_cost,
@@ -217,6 +264,8 @@ def evaluate_tour(
         level_penalty=level_penalty,
         log_penalty=log_penalty,
         final_level=sim_level,
+        timed_penalty=timed_penalty,
+        timed_overflows=timed_overflows,
     )
 
 
@@ -233,6 +282,11 @@ def _fast_cost(
     ds_gy = graph.death_skip_gy
     ds_time = graph.death_skip_time
     has_gy = bool(graph.graveyards)
+    has_timed = graph.has_timed_quests
+    has_sa = graph.has_stay_alive
+    timed_slot = graph.node_timed_slot
+    time_limit = graph.node_time_limit
+    sa_delta = graph.node_stay_alive_delta
     last_combat_pos = -1
     if has_gy:
         for k in range(len(tour) - 1, -1, -1):
@@ -250,6 +304,9 @@ def _fast_cost(
     sim_level = start_level
     sim_xp = 0
     active_quests = 0
+    active_stay_alive = 0
+    sim_clock = 0.0
+    timed_start = [-1.0] * graph.num_timed_quests if has_timed else None
 
     prev_idx = -1
     cur_hub: int | None = None
@@ -258,6 +315,7 @@ def _fast_cost(
     for idx, u in enumerate(tour):
         nd = nodes[u]
         nhub = nd.hub_id
+        step_travel = 0.0
         if nhub is not None:
             if cur_camp_group:
                 cur_camp_group = []
@@ -267,15 +325,20 @@ def _fast_cost(
                     walk_t = travel_mat[prev_idx][u]
                     if (
                         has_gy
+                        and active_stay_alive == 0
                         and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
                         and ds_gy[prev_idx] != -1
                         and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
                     ):
-                        travel_sec += ds_time[prev_idx][u]
+                        step_travel = ds_time[prev_idx][u]
                     else:
-                        travel_sec += walk_t
+                        step_travel = walk_t
+                    travel_sec += step_travel
                 cur_hub = nhub
-            work_sec += nd.work_time
+            step_work = nd.work_time
+            work_sec += step_work
+            if has_timed:
+                sim_clock += step_travel * TIMED_TRAVEL_CLOCK_MULT + step_work * TIMED_NPC_CLOCK_MULT
         else:
             cur_hub = None
             if cur_camp_group:
@@ -287,39 +350,63 @@ def _fast_cost(
                         break
                 if merged:
                     cur_camp_group.append(u)
-                    work_sec += nd.work_time * CAMP_OVERLAP_WORK_MULT
+                    step_work = nd.work_time * CAMP_OVERLAP_WORK_MULT
+                    work_sec += step_work
                 else:
                     cur_camp_group = [u]
                     if prev_idx != -1:
                         walk_t = travel_mat[prev_idx][u]
                         if (
                             has_gy
+                            and active_stay_alive == 0
                             and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
                             and ds_gy[prev_idx] != -1
                             and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
                         ):
-                            travel_sec += ds_time[prev_idx][u]
+                            step_travel = ds_time[prev_idx][u]
                         else:
-                            travel_sec += walk_t
-                    work_sec += nd.work_time
+                            step_travel = walk_t
+                        travel_sec += step_travel
+                    step_work = nd.work_time
+                    work_sec += step_work
             else:
                 cur_camp_group = [u]
                 if prev_idx != -1:
                     walk_t = travel_mat[prev_idx][u]
                     if (
                         has_gy
+                        and active_stay_alive == 0
                         and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
                         and ds_gy[prev_idx] != -1
                         and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
                     ):
-                        travel_sec += ds_time[prev_idx][u]
+                        step_travel = ds_time[prev_idx][u]
                     else:
-                        travel_sec += walk_t
-                work_sec += nd.work_time
+                        step_travel = walk_t
+                    travel_sec += step_travel
+                step_work = nd.work_time
+                work_sec += step_work
+            if has_timed:
+                sim_clock += step_travel * TIMED_TRAVEL_CLOCK_MULT + step_work * TIMED_CAMP_CLOCK_MULT
 
         prev_idx = u
 
         kind = nd.kind
+        if has_timed:
+            slot = timed_slot[u]
+            if slot >= 0:
+                if kind == "accept" or kind == "item_accept":
+                    timed_start[slot] = sim_clock  # type: ignore[index]
+                elif kind == "turnin":
+                    t0 = timed_start[slot]  # type: ignore[index]
+                    if t0 >= 0.0:
+                        elapsed = sim_clock - t0
+                        budget = time_limit[u]
+                        if elapsed > budget:
+                            penalty += TIMED_OVERFLOW_BASE_PENALTY_SEC + (elapsed - budget) * TIMED_OVERFLOW_PER_SEC
+        if has_sa:
+            active_stay_alive += sa_delta[u]
+
         if kind == "accept" or kind == "item_accept":
             if nd.req_level > sim_level + 1:
                 penalty += (nd.req_level - sim_level - 1) * REQ_LEVEL_PENALTY_SEC
@@ -522,6 +609,12 @@ def construct_initial_tour(
     prev_idx = -1
     cur_hub: int | None = None
     cur_camp_group: list[int] = []
+    has_timed = graph.has_timed_quests
+    has_sa = graph.has_stay_alive
+    timed_slot = graph.node_timed_slot
+    sa_delta = graph.node_stay_alive_delta
+    active_timed_slots: set[int] = set()
+    active_stay_alive = 0
 
     for step in range(n):
         avail = [u for u in range(n) if is_ready(u)]
@@ -551,6 +644,7 @@ def construct_initial_tour(
                     t_cost = travel_mat[prev_idx][u]
                     if (
                         graph.graveyards
+                        and active_stay_alive == 0
                         and sim_level <= DEATH_SKIP_MAX_LEVEL
                         and graph.death_skip_gy[prev_idx] != -1
                         and graph.death_skip_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < t_cost
@@ -574,9 +668,22 @@ def construct_initial_tour(
                     if nd.quest_level > sim_level + 2:
                         lvl_pen += (nd.quest_level - sim_level - 2) * CAMP_DIFFICULTY_PENALTY_SEC
 
+                # Timed-quest awareness: prioritize finishing active timed quests and accept timed quests last at a hub
+                timed_bias = 0.0
+                if has_timed:
+                    u_slot = timed_slot[u]
+                    if active_timed_slots:
+                        if u_slot in active_timed_slots and nd.kind in ("camp", "vendor", "turnin"):
+                            timed_bias -= 180.0
+                        elif nd.hub_id != cur_hub:
+                            timed_bias += 120.0
+                    if u_slot >= 0 and nd.kind in ("accept", "item_accept"):
+                        # Defer accepting timed quests until other same-hub tasks are done
+                        timed_bias += 20.0
+
                 # Slight preference for turnins over accepts when tied
                 kind_bias = -2.0 if nd.kind == "turnin" else (0.0 if nd.kind == "vendor" else 1.0)
-                score = t_cost + lvl_pen + kind_bias + u * 1e-6
+                score = t_cost + lvl_pen + timed_bias + kind_bias + u * 1e-6
 
             if score < best_score:
                 best_score = score
@@ -588,6 +695,15 @@ def construct_initial_tour(
             in_deg[s] -= 1
 
         nd = nodes[best_u]
+        if has_timed:
+            b_slot = timed_slot[best_u]
+            if b_slot >= 0:
+                if nd.kind in ("accept", "item_accept"):
+                    active_timed_slots.add(b_slot)
+                elif nd.kind == "turnin":
+                    active_timed_slots.discard(b_slot)
+        if has_sa:
+            active_stay_alive += sa_delta[best_u]
         if nd.hub_id is not None:
             cur_hub = nd.hub_id
             cur_camp_group = []
@@ -737,11 +853,14 @@ def local_search(
 
             # Smart candidate insertion points:
             # - If hub node: every stop boundary + inside every other visit of the same hub
+            #   (for timed hub nodes, also every stop boundary so timed accepts/turnins can
+            #    break out of a hub stop to tighten their timer window)
             # - If camp node: next to every overlapping camp + every stop boundary
             cand_ins = {min_ins, max_ins}
             if nd.hub_id is not None:
+                is_timed_u = graph.has_timed_quests and graph.node_timed_slot[u] >= 0
                 for st_a, st_b in stops:
-                    if nodes[best_tour[st_a]].hub_id == nd.hub_id:
+                    if is_timed_u or nodes[best_tour[st_a]].hub_id == nd.hub_id:
                         ra = st_a if st_a < u_idx else st_a - 1
                         rb = (st_b + 1) if st_b < u_idx else st_b
                         if min_ins <= ra <= max_ins:

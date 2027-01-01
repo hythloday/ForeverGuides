@@ -13,6 +13,7 @@ Modeling a WoW zone as a graph—where quest interactions are **nodes (vertices)
 | **Quest lifecycles & hub revisits** | Physical NPCs/hubs are visited multiple times (e.g. Goldshire at lvl 5, 7, 9), and quests require `Accept -> Objective -> TurnIn` + prereq chains. | **Sequential Ordering Problem (SOP):** Nodes are *quest events*, not physical NPCs, with a precedence DAG $E_{\text{prec}}$. Co-located hub events have `0` travel cost between them. |
 | **Mob spawn clouds & quest stacking** | An objective ("Kill 10 Kobolds") is a *set of spawn clusters*, and overlapping active quests can be completed simultaneously. | **Generalized TSP (GTSP) + Synergy:** Consecutive overlapping camp nodes incur `0` extra travel and a **65% combat work-time discount** (approximating $\max(t_a, t_b)$ instead of $t_a + t_b$). |
 | **Quest log cap & level gating** | Accepting adds `+1` to the 20-quest log; turning in frees `-1` and awards XP that unlocks higher `required_level` quests. | **Resource-Constrained Pickup-and-Delivery (PDP):** State-dependent penalties along the tour prefix for quest-log overflow and level deficits. |
+| **Timed & fail-on-death quests** | Timed quests expire if the solver detours after `Accept`, and `STAY_ALIVE` quests fail on Spirit Healer death-skips. | **Time-Window & Resource Constraints:** Cumulative wall-clock timer check between `Accept` and `TurnIn` (`timed_quests.json` + text fallback) and death-skip blocking while any `quest_flags & 1` quest is active. |
 | **Death-skips, hearths, flight paths** | Dying at a far combat camp teleports you to a Spirit Healer, which is one-way and state-dependent (Rez Sickness). | **Asymmetric / Directed Shortcut Edges:** Directed edges $w_{\text{death}}(u \to v)$ valid only out of combat nodes when `level <= 10` or no combat follows. |
 
 ---
@@ -52,7 +53,7 @@ flowchart LR
 #### Objective Function
 Every tour $\pi = [v_0, \dots, v_{n-1}]$ is evaluated in a single $O(n)$ forward pass, with all terms expressed in **seconds**:
 
-$$\text{Cost}(\pi) = T_{\text{travel}}(\pi) + T_{\text{work}}(\pi) + H(\pi) \cdot c_{\text{hub}} + P_{\text{level}}(\pi) + P_{\text{log}}(\pi)$$
+$$\text{Cost}(\pi) = T_{\text{travel}}(\pi) + T_{\text{work}}(\pi) + H(\pi) \cdot c_{\text{hub}} + P_{\text{level}}(\pi) + P_{\text{log}}(\pi) + P_{\text{timed}}(\pi)$$
 
 * $T_{\text{travel}}$: Sum of directed edge travel times between consecutive distinct hubs/camps (using death-skip shortcut time where valid and cheaper).
 * $T_{\text{work}}$: Node execution time (`2s` NPC, `45s + 20s*(extra_objs)` camp, `25s` item-accept); consecutive overlapping camp nodes pay `0.35x` work time (65% synergy discount).
@@ -61,6 +62,7 @@ $$\text{Cost}(\pi) = T_{\text{travel}}(\pi) + T_{\text{work}}(\pi) + H(\pi) \cdo
   * `400s` per level below `req_level - 1` on accept.
   * `55s` per level above `sim_level + 2` on camp (`27.5s` above `sim_level + 3` on accept).
 * $P_{\text{log}}$: `500s` per active quest above the 20-quest log cap.
+* $P_{\text{timed}}$: Wall-clock deadline penalty (`1000s + 5s/s` overflow) when projected elapsed time between `Accept` and `TurnIn` exceeds `0.85 * time_limit_sec` (resolved via [timed_quests.py](../pipeline/compile/timed_quests.py) / [timed_quests.json](../pipeline/compile/timed_quests.json)). Death-skip edges are also disabled while any `STAY_ALIVE` (`quest_flags & 1`) quest is active.
 
 #### Search Strategy
 1. **Multi-start topological construction:** Identifies up to 6 distinct lowest-level starting hubs (hubs with a precedence-free `accept`) and builds a greedy nearest-neighbor precedence-feasible tour from each.

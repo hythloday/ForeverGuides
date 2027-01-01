@@ -38,6 +38,7 @@ from lower import (
     optional_item_chain_qids,
 )
 from solver import solve_zone_sop
+from timed_quests import resolve_quest_timing
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = REPO_ROOT / "build" / "forever.sqlite"
@@ -170,6 +171,9 @@ class QuestInfo:
     vendor_items: list[dict[str, Any]] = field(default_factory=list)
     ah_items: list[dict[str, Any]] = field(default_factory=list)
     is_auto_complete: bool = False  # delivery / talk-only quest (no kills/loots/triggers)
+    quest_flags: int = 0
+    time_limit_sec: int | None = None
+    stay_alive: bool = False
 
 
 def dist(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -330,12 +334,18 @@ def load_zone_quests(
     for iid, vid in cur.execute("SELECT item_id, npc_id FROM item_vendors"):
         item_vendors[iid].append(vid)
 
-    # Check whether quests table has required_skill columns (backwards-compatible with older fixtures)
+    # Check whether quests table has optional columns (backwards-compatible with older fixtures)
     quest_cols = {row[1] for row in cur.execute("PRAGMA table_info(quests)")}
     skill_select = (
         "q.required_skill_id, q.required_skill_value, q.required_specialization"
         if "required_skill_id" in quest_cols
         else "NULL, NULL, NULL"
+    )
+    timing_select = (
+        "COALESCE(q.quest_flags, 0), "
+        + ("q.limit_time" if "limit_time" in quest_cols else "NULL")
+        if "quest_flags" in quest_cols
+        else "0, NULL"
     )
 
     # Pull candidate quests on this ui_map_id, plus non-dungeon zone quests tagged to
@@ -347,7 +357,7 @@ def load_zone_quests(
                COALESCE(q.required_races, 0), COALESCE(q.required_classes, 0),
                q.faction, COALESCE(q.xp, 0), COALESCE(q.special_flags, 0),
                q.objectives_text_json, q.trigger_end_json, q.breadcrumb_for_quest_id,
-               q.ui_map_id, {skill_select}
+               q.ui_map_id, {skill_select}, {timing_select}
         FROM quests q
         LEFT JOIN dungeon_area_aliases da ON da.alias_area_id = q.zone_or_sort
         WHERE (
@@ -442,7 +452,11 @@ def load_zone_quests(
             _, name, req_lvl, q_lvl, req_races, req_classes, q_faction, xp, _,
             obj_text_json, trig_json, breadcrumb_for, q_ui_map_id,
             req_skill_id, req_skill_val, req_spec,
+            q_flags, db_limit_time,
         ) = raw_by_id[qid]
+        time_limit_sec, stay_alive = resolve_quest_timing(
+            qid, q_flags, obj_text_json, db_limit_time=db_limit_time
+        )
         qi = QuestInfo(
             id=qid,
             name=name or f"Quest {qid}",
@@ -459,6 +473,9 @@ def load_zone_quests(
             prereq_group=[p for p in prereq_group[qid] if p in kept_ids],
             exclusive_to=[p for p in exclusive_to[qid] if p in kept_ids],
             breadcrumb_for=breadcrumb_for,
+            quest_flags=q_flags or 0,
+            time_limit_sec=time_limit_sec,
+            stay_alive=stay_alive,
         )
 
         # Resolve starter on this map (prefer NPC/object, then item-drop starter)
@@ -787,6 +804,12 @@ def load_cross_map_quests(
         if "required_skill_id" in quest_cols
         else "NULL, NULL, NULL"
     )
+    timing_select = (
+        "COALESCE(q.quest_flags, 0), "
+        + ("q.limit_time" if "limit_time" in quest_cols else "NULL")
+        if "quest_flags" in quest_cols
+        else "0, NULL"
+    )
 
     rows = cur.execute(
         f"""
@@ -794,7 +817,7 @@ def load_cross_map_quests(
                COALESCE(q.required_races, 0), COALESCE(q.required_classes, 0),
                q.faction, COALESCE(q.xp, 0), COALESCE(q.special_flags, 0),
                q.objectives_text_json, q.trigger_end_json, q.breadcrumb_for_quest_id,
-               q.ui_map_id, {skill_select}
+               q.ui_map_id, {skill_select}, {timing_select}
         FROM quests q
         LEFT JOIN dungeon_area_aliases da ON da.alias_area_id = q.zone_or_sort
         WHERE q.ui_map_id IN ({placeholders})
@@ -873,7 +896,11 @@ def load_cross_map_quests(
             _, name, req_lvl, q_lvl, req_races, req_classes, q_faction, xp, _,
             obj_text_json, trig_json, breadcrumb_for, q_ui_map_id,
             req_skill_id, req_skill_val, req_spec,
+            q_flags, db_limit_time,
         ) = raw_by_id[qid]
+        time_limit_sec, stay_alive = resolve_quest_timing(
+            qid, q_flags, obj_text_json, db_limit_time=db_limit_time
+        )
         qi = QuestInfo(
             id=qid,
             name=name or f"Quest {qid}",
@@ -887,6 +914,9 @@ def load_cross_map_quests(
             required_skill_value=req_skill_val,
             required_specialization=req_spec,
             breadcrumb_for=breadcrumb_for,
+            quest_flags=q_flags or 0,
+            time_limit_sec=time_limit_sec,
+            stay_alive=stay_alive,
         )
 
         # Resolve starter on any map in map_ids (prefer q_ui_map_id)
@@ -2687,13 +2717,14 @@ def compile_zone_guide(
             guide["classes"] = [player_class]
         validate_guide(guide)
         ds_info = f", {stats['death_skips']} death-skips" if allow_death_skips else ""
+        timed_info = f", {metrics.timed_overflows} timed overflows" if metrics.timed_overflows else ""
         prof_info = f", {prof_attached} profession quests tagged" if prof_attached else ""
         cls_info = f", {cls_attached} class quests tagged" if cls_attached else ""
         cz_info = f", {cz_attached} cross-zone pickups" if cz_attached else ""
         fz_info = f", {fz_attached} foreign-zone objectives" if fz_attached else ""
         print(
             f"Compiled '{title}' [SOP]: {len(guide['steps'])} steps, {stats['completed']}/{stats['total_quests']} quests completed "
-            f"({stats['merged_camp_steps']} merged camp steps, {stats['dungeon_pickups']} optional dungeon pickups{cz_info}{fz_info}{ds_info}{prof_info}{cls_info}, "
+            f"({stats['merged_camp_steps']} merged camp steps, {stats['dungeon_pickups']} optional dungeon pickups{cz_info}{fz_info}{ds_info}{timed_info}{prof_info}{cls_info}, "
             f"travel {metrics.travel_yards:.0f} yds / {metrics.hub_visits} hubs, final sim level {stats['final_sim_level']})"
         )
         return guide
@@ -3443,9 +3474,10 @@ def compile_multi_zone_guides(
         guides.append(guide)
 
     seg_summary = " -> ".join(f"{g['title']} ({len(g['steps'])} steps)" for g in guides)
+    timed_info = f", {metrics.timed_overflows} timed overflows" if metrics.timed_overflows else ""
     print(
         f"Compiled multi-zone '{guide_id_prefix}' [SOP]: {len(guides)} parts [{seg_summary}], "
-        f"{len(graph.quests)} quests, travel {metrics.travel_yards:.0f} yds / {metrics.hub_visits} hubs, "
+        f"{len(graph.quests)} quests, travel {metrics.travel_yards:.0f} yds / {metrics.hub_visits} hubs{timed_info}, "
         f"final sim level {metrics.final_level}"
     )
     return guides
