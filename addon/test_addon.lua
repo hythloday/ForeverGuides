@@ -1370,4 +1370,104 @@ do
     "Single remaining specific-location loot item must have keepDistance=true and isArea=false")
 end
 
+-- 21. Compound "Kill A & B" labels must not lose B when merged with "Kill A",
+-- and point-NPC "Talk to ..." complete tasks must resolve with isArea=false.
+do
+  local mergedBoarBearStep = {
+    id = "s_boars_bears",
+    title = "Beer Basted Boar Ribs (+1 merged)",
+    waypoint = { mapId = 1426, x = 0.4258, y = 0.6124 },
+    tasks = {
+      {
+        type = "complete",
+        questId = 317,
+        label = "Complete [Stocking Jetsteam]",
+        arrowLabel = "Kill Boars & Bears",
+        waypoint = { mapId = 1426, x = 0.4257, y = 0.6124 },
+      },
+      {
+        type = "complete",
+        questId = 384,
+        objIndex = 1,
+        label = "Collect Crag Boar Rib",
+        arrowLabel = "Kill Boars",
+        waypoint = { mapId = 1426, x = 0.4545, y = 0.6200 },
+      },
+    },
+  }
+  assert(ns.FormatStepTitle(mergedBoarBearStep) == "Kill Boars & Bears",
+    "Expected 'Kill Boars & Bears' when merging 'Kill Boars & Bears' + 'Kill Boars', got " .. tostring(ns.FormatStepTitle(mergedBoarBearStep)))
+
+  local specificBoarBear = ns.FormatArrowStepLabel({
+    { type = "complete", questId = 317, arrowLabel = "Kill Young Boar & Bears" },
+    { type = "complete", questId = 384, arrowLabel = "Kill Boars" },
+  })
+  assert(specificBoarBear == "Kill Bears & Boars" or specificBoarBear == "Kill Boars & Bears",
+    "Expected Bears + Boars preserved after collapsing Young Boar into Boars, got " .. tostring(specificBoarBear))
+
+  local talkCombined = ns.FormatArrowStepLabel({
+    { type = "complete", questId = 99141, objIndex = 1, arrowLabel = "Talk to Gordo" },
+    { type = "complete", questId = 99141, objIndex = 2, arrowLabel = "Talk to Dillinger" },
+  })
+  assert(talkCombined == "Talk to Gordo & Dillinger",
+    "Expected 'Talk to Gordo & Dillinger', got " .. tostring(talkCombined))
+
+  local talkStep = {
+    id = "s_talk_npc",
+    title = "Patience",
+    waypoint = { mapId = 1420, x = 0.58, y = 0.52 },
+    tasks = {
+      {
+        type = "complete",
+        questId = 99141,
+        objIndex = 1,
+        label = "Collect Dillinger's Report",
+        arrowLabel = "Talk to Deathguard Dillinger",
+        waypoint = { mapId = 1420, x = 0.58, y = 0.52 },
+      },
+    },
+  }
+  local talkGuide = { id = "synthetic_talk", steps = { talkStep } }
+  state.completed = {}
+  state.active = { [99141] = true }
+  state.objectives = { [99141] = { { text = "0/1 Dillinger's Report", numFulfilled = 0, numRequired = 1, finished = false } } }
+  local talkTarget = ns.ResolveArrowTarget(talkGuide, talkStep)
+  assert(talkTarget and talkTarget.label == "Talk to Deathguard Dillinger",
+    "Expected 'Talk to Deathguard Dillinger', got " .. tostring(talkTarget and talkTarget.label))
+  assert(talkTarget.isArea == false and talkTarget.keepDistance == false,
+    "Point-NPC 'Talk to ...' complete task must have isArea=false and keepDistance=false")
+
+  -- Verify compiled Dun Morogh guide no longer tells the player to "Kill Innkeeper Belm"
+  -- and keeps "Kill Boars & Bears" on the merged Stocking Jetsteam + Crag Boar Rib step.
+  assert(loadfile("addon/Guides/alliance_gnome_warlock_01_15_p1_dun_morogh.lua"))("ForeverGuide", ns)
+  local dmGuide = ns.guides["alliance_gnome_warlock_01_15_p1_dun_morogh"]
+  assert(dmGuide, "Missing compiled alliance_gnome_warlock_01_15_p1_dun_morogh guide")
+  local foundRhapsodyBuy = false
+  local foundBoarBearStep = false
+  for _, st in ipairs(dmGuide.steps) do
+    for _, tk in ipairs(st.tasks) do
+      assert(tk.arrowLabel ~= "Kill Innkeeper Belm", "Found forbidden 'Kill Innkeeper Belm' in " .. tostring(st.id))
+      if tk.type == "item" and tk.itemId == 2894 then
+        foundRhapsodyBuy = true
+        assert(tk.vendorNpcId == 1247 and tk.vendorName == "Innkeeper Belm",
+          "Expected Rhapsody Malt vendor to be Innkeeper Belm (1247)")
+        assert(ns.FormatArrowTaskLabel(tk) == "Buy from Innkeeper Belm",
+          "Expected 'Buy from Innkeeper Belm', got " .. tostring(ns.FormatArrowTaskLabel(tk)))
+      end
+    end
+    local has317, has384 = false, false
+    for _, tk in ipairs(st.tasks) do
+      if tk.type == "complete" and tk.questId == 317 then has317 = true end
+      if tk.type == "complete" and tk.questId == 384 then has384 = true end
+    end
+    if has317 and has384 then
+      foundBoarBearStep = true
+      assert(ns.FormatStepTitle(st) == "Kill Boars & Bears",
+        "Expected merged 317+384 step title 'Kill Boars & Bears', got " .. tostring(ns.FormatStepTitle(st)))
+    end
+  end
+  assert(foundRhapsodyBuy, "Expected Rhapsody Malt (2894) vendor buy task in Dun Morogh guide")
+  assert(foundBoarBearStep, "Expected merged 317+384 step in Dun Morogh guide")
+end
+
 print("ALL ADDON ENGINE, AUTO-ACCEPT, DEBUG & COMPILED GUIDE TESTS PASSED (" .. #guideFiles .. " guides verified)")

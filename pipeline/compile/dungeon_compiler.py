@@ -31,6 +31,8 @@ from compiler import (
     decode_classes,
     decode_races,
     dist,
+    is_friendly_vendor,
+    is_non_hostile_npc,
     load_class_trainers,
     primary_cluster,
     race_matches,
@@ -204,7 +206,7 @@ def compile_dungeon_guide(
             """
             SELECT id, name, COALESCE(required_level, 1), COALESCE(quest_level, 1),
                    COALESCE(required_races, 0), COALESCE(required_classes, 0),
-                   faction, COALESCE(xp, 0), ui_map_id
+                   faction, COALESCE(xp, 0), ui_map_id, objectives_text_json
             FROM quests
             """
         ).fetchall()
@@ -232,7 +234,13 @@ def compile_dungeon_guide(
                         break
 
     # 3. Resolve NPCs, objects, spawns, starters, finishers, objectives for needed_qids
-    npc_names = dict(cur.execute("SELECT id, name FROM npcs").fetchall())
+    npc_names: dict[int, str | None] = {}
+    npc_friendly: dict[int, str | None] = {}
+    npc_flags_map: dict[int, int] = {}
+    for nid, nname, friendly, nflags in cur.execute("SELECT id, name, friendly_to_faction, COALESCE(npc_flags, 0) FROM npcs"):
+        npc_names[nid] = nname
+        npc_friendly[nid] = friendly
+        npc_flags_map[nid] = int(nflags or 0)
     obj_names = dict(cur.execute("SELECT id, name FROM objects").fetchall())
     item_names = dict(cur.execute("SELECT id, name FROM items").fetchall())
 
@@ -247,6 +255,10 @@ def compile_dungeon_guide(
     item_npc_drops: dict[int, list[int]] = defaultdict(list)
     for iid, sid in cur.execute("SELECT item_id, source_id FROM item_drops WHERE source_type = 'npc'"):
         item_npc_drops[iid].append(sid)
+
+    item_vendors: dict[int, list[int]] = defaultdict(list)
+    for iid, vid in cur.execute("SELECT item_id, npc_id FROM item_vendors"):
+        item_vendors[iid].append(vid)
 
     n_placeholders = ",".join("?" for _ in needed_qids)
     starters: dict[int, list[tuple[str, int]]] = defaultdict(list)
@@ -278,7 +290,7 @@ def compile_dungeon_guide(
 
     qmap: dict[int, DungeonQuest] = {}
     for qid in needed_qids:
-        _, name, req_lvl, q_lvl, req_races, req_classes, q_fac, xp, q_uimap = all_q_meta[qid]
+        _, name, req_lvl, q_lvl, req_races, req_classes, q_fac, xp, q_uimap, obj_text_json = all_q_meta[qid]
         dq = DungeonQuest(
             id=qid,
             name=name or f"Quest {qid}",
@@ -336,9 +348,15 @@ def compile_dungeon_guide(
                 if otype == "creature":
                     for mm, pts in npc_spawns.get(eid, {}).items():
                         obj_spawns_by_map[mm].extend(pts)
-                    raw_lbl = otext or f"Kill {npc_names.get(eid, f'NPC {eid}')}"
+                    friendly_npc = is_non_hostile_npc(
+                        npc_friendly.get(eid), npc_flags_map.get(eid), faction, npc_names.get(eid), obj_text_json
+                    )
+                    verb = "Talk to" if friendly_npc else "Kill"
+                    raw_lbl = otext or f"{verb} {npc_names.get(eid, f'NPC {eid}')}"
                     labels.append(raw_lbl)
-                    arrow_labels.append(make_objective_effort_label(otype, raw_lbl, [npc_names.get(eid, "")]))
+                    arrow_labels.append(
+                        make_objective_effort_label(otype, raw_lbl, [npc_names.get(eid, "")], friendly_npc=friendly_npc)
+                    )
                 elif otype == "object":
                     for mm, pts in obj_spawns.get(eid, {}).items():
                         obj_spawns_by_map[mm].extend(pts)
@@ -346,15 +364,30 @@ def compile_dungeon_guide(
                     labels.append(raw_lbl)
                     arrow_labels.append(make_objective_effort_label(otype, raw_lbl, (), [obj_names.get(eid, "")]))
                 elif otype == "item":
-                    drop_nids = list(item_npc_drops.get(eid, ()))
+                    friendly_vendor_ids = {
+                        vid for vid in item_vendors.get(eid, ())
+                        if is_friendly_vendor(npc_friendly.get(vid), faction)
+                    }
+                    drop_nids = [nid for nid in item_npc_drops.get(eid, ()) if nid not in friendly_vendor_ids]
                     for nid in drop_nids:
                         for mm, pts in npc_spawns.get(nid, {}).items():
                             obj_spawns_by_map[mm].extend(pts)
+                    friendly_npc = bool(drop_nids) and all(
+                        is_non_hostile_npc(
+                            npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                        )
+                        for nid in drop_nids
+                    )
                     iname = item_names.get(eid, f"Item {eid}")
                     raw_lbl = otext or f"Collect {iname}"
                     labels.append(raw_lbl)
                     arrow_labels.append(make_objective_effort_label(
-                        otype, raw_lbl, [npc_names.get(nid, "") for nid in drop_nids], (), item_name=iname,
+                        otype,
+                        raw_lbl,
+                        [npc_names.get(nid, "") for nid in drop_nids],
+                        (),
+                        item_name=iname,
+                        friendly_npc=friendly_npc,
                     ))
             if obj_spawns_by_map:
                 m, c, spots = best_spawn_for_entity(obj_spawns_by_map, [q_uimap, ent_map], dungeon_ui_maps)
