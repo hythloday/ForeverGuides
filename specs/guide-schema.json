@@ -251,6 +251,11 @@
           "type": "string",
           "description": "Optional short player tip displayed under the tasks."
         },
+        "noteOnComplete": {
+          "type": "boolean",
+          "default": false,
+          "description": "If true, also echo step.note to chat when the step completes and advances."
+        },
         "sticky": {
           "type": "boolean",
           "default": false,

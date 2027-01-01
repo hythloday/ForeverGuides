@@ -95,6 +95,12 @@ function ns.RefreshUI()
     if ns.TelemetrySyncActiveStep then
       ns.TelemetrySyncActiveStep(guide, nil, nil)
     end
+    if ns.ConsumeStepTransitionNote then
+      local transNote = ns.ConsumeStepTransitionNote(guide, nil)
+      if transNote then
+        print("|cff66ccffForeverGuide:|r " .. transNote)
+      end
+    end
     if guide.nextGuide and ns.guides[guide.nextGuide] then
       ns.SetActiveGuide(guide.nextGuide)
       return
@@ -129,6 +135,12 @@ function ns.RefreshUI()
   local arrowTarget = ns.ResolveArrowTarget(guide, active)
   if ns.TelemetrySyncActiveStep then
     ns.TelemetrySyncActiveStep(guide, active, arrowTarget)
+  end
+  if ns.ConsumeStepTransitionNote then
+    local transNote = ns.ConsumeStepTransitionNote(guide, active)
+    if transNote then
+      print("|cff66ccffForeverGuide:|r " .. transNote)
+    end
   end
   local focusedTask = arrowTarget and arrowTarget.task
   pushRow("|cffffd100" .. ns.FormatStepTitle(active, guide.id) .. "|r", nil)
@@ -167,6 +179,10 @@ function ns.RefreshUI()
         end
       end
     end
+  end
+
+  if active.note and active.note ~= "" then
+    pushRow("|cff99ccffNote:|r |cffcccccc" .. active.note .. "|r", nil)
   end
 
   -- Upcoming preview steps

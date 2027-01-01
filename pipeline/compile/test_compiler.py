@@ -1924,6 +1924,143 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
         )
         db.conn.close()
 
+    def test_annotate_ux_notes_deferred_split_objectives_and_emitter(self) -> None:
+        """Post-lowering annotate_ux_notes flags split quests hidden beyond preview_horizon and skips near/conditional splits."""
+        import emitter
+        import lower
+
+        def make_step(sid: str, tasks: list[dict[str, Any]], **extra: Any) -> dict[str, Any]:
+            st: dict[str, Any] = {"id": sid, "title": f"Step {sid}", "tasks": tasks}
+            st.update(extra)
+            return st
+
+        # Build a guide with:
+        # - q=99162 split across s001 (obj 3), s006 (obj 1, gap 5 > 3), s011 (obj 2, gap 5 > 3)
+        # - q=500 split across s002 (obj 1), s004 (obj 2, gap 2 <= 3 -> should NOT annotate)
+        # - q=600 conditional questsActive split mixed into unconditional s001 and s007 -> must NOT leak note
+        # - q=700 cross-guide split from guide1 s009 (obj 1) to guide2 s001 (obj 2)
+        guide1: dict[str, Any] = {
+            "schemaVersion": 1,
+            "id": "test_p1",
+            "title": "Dun Morogh (1-10)",
+            "faction": "Alliance",
+            "minLevel": 1,
+            "maxLevel": 10,
+            "meta": {"gameBuild": "1.60.1", "interfaceVersion": 16001, "questieDbCommit": "abc", "compiledAt": "2027-01-01T00:00:00Z"},
+            "steps": [
+                make_step("s001", [
+                    {"type": "complete", "questId": 99162, "objIndex": 3, "label": "Collect Coalbeard's Rifle"},
+                    {"type": "complete", "questId": 600, "objIndex": 1, "label": "Foreign Obj 1", "onlyIf": {"questsActive": [600]}},
+                ]),
+                make_step("s002", [{"type": "complete", "questId": 500, "objIndex": 1, "label": "Near Obj 1"}]),
+                make_step("s003", [{"type": "goto", "label": "Filler 3"}]),
+                make_step("s004", [{"type": "complete", "questId": 500, "objIndex": 2, "label": "Near Obj 2"}]),
+                make_step("s005", [{"type": "goto", "label": "Filler 5"}]),
+                make_step("s006", [
+                    {"type": "complete", "questId": 99162, "objIndex": 1, "label": "Collect Stoneanvil's Rifle"},
+                ], note="Existing tip."),
+                make_step("s007", [
+                    {"type": "goto", "label": "Filler 7"},
+                    {"type": "complete", "questId": 600, "objIndex": 2, "label": "Foreign Obj 2", "onlyIf": {"questsActive": [600]}},
+                ]),
+                make_step("s008", [{"type": "goto", "label": "Filler 8"}]),
+                make_step("s009", [{"type": "complete", "questId": 700, "objIndex": 1, "label": "Cross Obj 1"}]),
+                make_step("s010", [{"type": "goto", "label": "Filler 10"}]),
+                make_step("s011", [{"type": "complete", "questId": 99162, "objIndex": 2, "label": "Collect Sunhammer's Rifle"}]),
+            ],
+        }
+        guide2: dict[str, Any] = {
+            "schemaVersion": 1,
+            "id": "test_p2",
+            "title": "Loch Modan (10-14)",
+            "faction": "Alliance",
+            "minLevel": 10,
+            "maxLevel": 14,
+            "meta": {"gameBuild": "1.60.1", "interfaceVersion": 16001, "questieDbCommit": "abc", "compiledAt": "2027-01-01T00:00:00Z"},
+            "steps": [
+                make_step("s001", [{"type": "complete", "questId": 700, "objIndex": 2, "label": "Cross Obj 2"}]),
+            ],
+        }
+        qnames = {99162: "Treacherous Cold", 500: "Near Quest", 600: "Foreign Quest", 700: "Cross Zone Quest"}
+
+        count = lower.annotate_ux_notes([guide1, guide2], qnames, preview_horizon=3)
+        self.assertEqual(count, 3)
+
+        # s001: 1/3 for Treacherous Cold, no leak from conditional q=600
+        s1 = guide1["steps"][0]
+        self.assertEqual(
+            s1.get("note"),
+            "Only 1/3 for [Treacherous Cold] here — remaining 2 collected later on the route.",
+        )
+        self.assertTrue(s1.get("noteOnComplete"))
+
+        # s002: gap=2 <= 3 -> untouched
+        self.assertNotIn("note", guide1["steps"][1])
+        self.assertNotIn("noteOnComplete", guide1["steps"][1])
+
+        # s006: appends cleanly to existing note, 2/3 -> final objective
+        s6 = guide1["steps"][5]
+        self.assertEqual(
+            s6.get("note"),
+            "Existing tip. 2/3 for [Treacherous Cold] here — final objective collected later on the route.",
+        )
+        self.assertTrue(s6.get("noteOnComplete"))
+
+        # s009: cross-guide split mentions next guide title
+        s9 = guide1["steps"][8]
+        self.assertEqual(
+            s9.get("note"),
+            "Only 1/2 for [Cross Zone Quest] here — final objective is in Loch Modan (10-14).",
+        )
+        self.assertTrue(s9.get("noteOnComplete"))
+
+        # Final parts (s011 in guide1, s001 in guide2) are not annotated
+        self.assertNotIn("note", guide1["steps"][10])
+        self.assertNotIn("note", guide2["steps"][0])
+
+        # Idempotent if run a second time
+        self.assertEqual(lower.annotate_ux_notes([guide1, guide2], qnames, preview_horizon=3), 0)
+
+        # Validates against schema and emits noteOnComplete = true cleanly in Lua (omitting false)
+        guide1["steps"][2]["note"] = "Pre-step hint."
+        guide1["steps"][2]["noteOnComplete"] = False
+        lua_src = emitter.emit_lua(guide1)
+        self.assertIn("noteOnComplete = true,", lua_src)
+        self.assertNotIn("noteOnComplete = false", lua_src)
+
+    def test_timed_and_stay_alive_hub_notes_set_note_on_complete(self) -> None:
+        """Timed and STAY_ALIVE accept-hub notes set noteOnComplete=True so auto-accept echoes them to chat."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "timed_noc.sqlite")
+        db.add_npc(100, "Quest Giver", [(WESTFALL_MAP_ID, 0.50, 0.50)], friendly="A")
+        db.add_npc(200, "Far Mob", [(WESTFALL_MAP_ID, 0.10, 0.10)], friendly=None)
+        db.add_quest(
+            99648, "Fragile Delivery", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=500,
+            starters=[("npc", 100)], finishers=[("npc", 100)],
+            objectives=[("creature", 200, "Kill Far Mob")],
+            quest_flags=1,
+        )
+        db.close()
+
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=5,
+            max_level=10,
+            guide_id="stay_alive_noc",
+            title="Stay Alive NoteOnComplete",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        self.assertIn("Do not die", guide["steps"][0].get("note", ""))
+        self.assertTrue(guide["steps"][0].get("noteOnComplete"))
+
 
 if __name__ == "__main__":
     unittest.main()

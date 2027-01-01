@@ -254,6 +254,9 @@ function ns.BuildDebugReport()
         sOk and "PASS" or "SKIP", fmtOnlyIfSpec(active.onlyIf), sReason and (" -> " .. sReason) or ""))
     end
     add("Step Waypoint: " .. fmtWaypoint(active.waypoint, pm, px, py))
+    if active.note and active.note ~= "" then
+      add(string.format("Step Note: \"%s\"%s", active.note, active.noteOnComplete and " [noteOnComplete]" or ""))
+    end
 
     local tasks = active.tasks or {}
     add(string.format("Tasks (%d total):", #tasks))

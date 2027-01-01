@@ -1265,3 +1265,57 @@ function ns.ResolveArrowTarget(guide, step, trace)
   target.keepDistance = keepDistance
   return target
 end
+
+ns._transitionNoteState = {
+  guideId = nil,
+  step = nil,
+  announced = {},
+}
+
+function ns.ResetStepTransitionNoteState()
+  ns._transitionNoteState = {
+    guideId = nil,
+    step = nil,
+    announced = {},
+  }
+  ns._lastSkippedStepKey = nil
+end
+
+-- Tracks active step changes within a guide and returns a carry-forward note string
+-- when a step with `noteOnComplete = true` completes naturally and advances.
+function ns.ConsumeStepTransitionNote(guide, activeStep)
+  local st = ns._transitionNoteState
+  if not guide or not guide.id then
+    st.guideId = nil
+    st.step = nil
+    return nil
+  end
+
+  local prevGuideId = st.guideId
+  local prevStep = st.step
+  st.guideId = guide.id
+  st.step = activeStep
+
+  if not prevStep or prevGuideId ~= guide.id then
+    return nil
+  end
+  if activeStep and activeStep.id == prevStep.id then
+    return nil
+  end
+
+  local key = guide.id .. ":" .. tostring(prevStep.id)
+  if ns._lastSkippedStepKey == key then
+    ns._lastSkippedStepKey = nil
+    return nil
+  end
+
+  if prevStep.noteOnComplete
+    and type(prevStep.note) == "string"
+    and prevStep.note ~= ""
+    and not st.announced[key]
+    and ns.IsStepComplete(guide.id, prevStep) then
+    st.announced[key] = true
+    return prevStep.note
+  end
+  return nil
+end

@@ -160,6 +160,7 @@ function ns.SkipStep(guideId, step)
   if ns.TelemetryOnManualAction then
     ns.TelemetryOnManualAction("skip", guideId, step.id)
   end
+  ns._lastSkippedStepKey = guideId .. ":" .. tostring(step.id)
   for i = 1, #step.tasks do
     db.manualDone[ns.TaskKey(guideId, step.id, i)] = true
   end

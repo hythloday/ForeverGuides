@@ -32,6 +32,7 @@ from graph import build_multi_zone_graph, build_quest_graph, is_multi_point_obje
 from hubs import hub_matches_point
 from lower import (
     add_quests_active,
+    annotate_ux_notes,
     conditional_chain_qids,
     is_optional_item_accept,
     lower_multi_zone_tour,
@@ -2855,6 +2856,7 @@ def compile_zone_guide(
         fz_attached = attach_foreign_zone_objectives(
             guide, foreign_zone_objectives, map_id, camp_merge_dist=CAMP_MERGE_DIST
         )
+        annotate_ux_notes([guide], {qid: q.name for qid, q in quests.items()})
         if player_class:
             guide["classes"] = [player_class]
         validate_guide(guide)
@@ -3416,6 +3418,7 @@ def compile_zone_guide(
     fz_attached = attach_foreign_zone_objectives(
         guide, foreign_zone_objectives, map_id, camp_merge_dist=CAMP_MERGE_DIST
     )
+    annotate_ux_notes([guide], {qid: q.name for qid, q in quests.items()})
     if player_class:
         guide["classes"] = [player_class]
     validate_guide(guide)
@@ -3651,10 +3654,13 @@ def compile_multi_zone_guides(
             attach_foreign_zone_objectives(
                 guide, foreign_zone_objs_by_map.get(mid, []), mid, camp_merge_dist=CAMP_MERGE_DIST
             )
-            validate_guide(guide)
         if player_class:
             guide["classes"] = [player_class]
         guides.append(guide)
+
+    annotate_ux_notes(guides, {qid: q.name for qid, q in graph.quests.items()})
+    for guide in guides:
+        validate_guide(guide)
 
     seg_summary = " -> ".join(f"{g['title']} ({len(g['steps'])} steps)" for g in guides)
     timed_info = f", {metrics.timed_overflows} timed overflows" if metrics.timed_overflows else ""
