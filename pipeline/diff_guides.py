@@ -196,6 +196,13 @@ def _load_solver_metrics_dir(metrics_dir: Path) -> dict[str, dict[str, Any]]:
     return by_guide
 
 
+def _resolve_db_path(db_arg: Path | None) -> Path:
+    """Resolve an explicit --db path (which may be relative to caller CWD) or the default DB."""
+    if db_arg is not None:
+        return db_arg.resolve()
+    return resolve_default_db(REPO_ROOT).resolve()
+
+
 def _compile_legacy_repo(
     repo_dir: Path,
     db_path: Path,
@@ -206,7 +213,10 @@ def _compile_legacy_repo(
     manifest_path: Path | None,
 ) -> float:
     """Compile guides in an older commit that lacks --out-json-dir / --jobs flags."""
-    manifest_file = manifest_path if manifest_path is not None else (repo_dir / "guides.json")
+    repo_dir = repo_dir.resolve()
+    db_path = db_path.resolve()
+    out_guides_dir = out_guides_dir.resolve()
+    manifest_file = (manifest_path if manifest_path is not None else (repo_dir / "guides.json")).resolve()
     manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
     entries = manifest.get("guides", [])
     if only:
@@ -268,6 +278,12 @@ def compile_snapshot(
     quiet: bool = False,
 ) -> dict[str, Any]:
     """Compile guides from `repo_dir` into `snapshot_dir` and write snapshot.json."""
+    snapshot_dir = snapshot_dir.resolve()
+    repo_dir = repo_dir.resolve()
+    db_path = db_path.resolve()
+    if manifest_path is not None:
+        manifest_path = manifest_path.resolve()
+
     if not db_path.exists():
         raise SystemExit(f"SQLite database not found: {db_path} (pass --db or run ./build.sh --db-only)")
 
@@ -490,7 +506,7 @@ def load_target(
 
 
 def cmd_snapshot(args: argparse.Namespace) -> None:
-    db_path = args.db if args.db is not None else resolve_default_db(REPO_ROOT)
+    db_path = _resolve_db_path(args.db)
     snap_dir = SNAPSHOTS_ROOT / args.name
     if args.ref:
         meta = compile_git_ref_snapshot(
@@ -509,7 +525,7 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
             label=args.name,
             only=args.only,
             jobs=args.jobs,
-            manifest_path=args.manifest,
+            manifest_path=args.manifest.resolve() if args.manifest is not None else None,
         )
 
     tot_yds = sum(m.get("walk_yards", 0.0) for m in (meta.get("metrics") or {}).values())
@@ -526,7 +542,7 @@ def cmd_snapshot(args: argparse.Namespace) -> None:
 
 
 def cmd_compare(args: argparse.Namespace) -> None:
-    db_path = args.db if args.db is not None else resolve_default_db(REPO_ROOT)
+    db_path = _resolve_db_path(args.db)
     db = QuestDBContext.from_sqlite(db_path if db_path.exists() else None)
 
     b_guides, b_metrics, b_inv, b_meta, b_solver = load_target(
@@ -580,7 +596,7 @@ def cmd_compare(args: argparse.Namespace) -> None:
 
 
 def cmd_check(args: argparse.Namespace) -> None:
-    db_path = args.db if args.db is not None else resolve_default_db(REPO_ROOT)
+    db_path = _resolve_db_path(args.db)
     db = QuestDBContext.from_sqlite(db_path if db_path.exists() else None)
 
     target = args.target

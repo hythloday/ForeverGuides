@@ -8,14 +8,21 @@ Run:
 from __future__ import annotations
 
 import copy
+import json
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 PIPELINE_DIR = Path(__file__).resolve().parents[1]
 if str(PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(PIPELINE_DIR))
+
+import diff_guides  # noqa: E402
 
 from guide_eval.metrics import (  # noqa: E402
     QuestDBContext,
@@ -342,6 +349,111 @@ class TestGuideEval(unittest.TestCase):
         text, errs = format_check_cli({"broken_guide": broken_inv}, {"broken_guide": compute_guide_metrics(normalize_guide(broken))}, target_label="test")
         self.assertGreaterEqual(errs, 2)
         self.assertIn("FAIL", text)
+
+    def test_compile_snapshot_resolves_relative_paths_for_other_worktree(self) -> None:
+        """Relative --db / --manifest / snapshot paths must be resolved before cwd=repo_dir."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            caller_dir = tmp_path / "main_repo"
+            worktree_dir = tmp_path / "detached_wt"
+            (caller_dir / "build").mkdir(parents=True)
+            (worktree_dir / "pipeline").mkdir(parents=True)
+
+            db_file = caller_dir / "build" / "forever.sqlite"
+            db_file.write_bytes(b"")
+            manifest_file = caller_dir / "custom_guides.json"
+            manifest_file.write_text('{"guides": []}\n', encoding="utf-8")
+            (worktree_dir / "pipeline" / "build_guides.py").write_text("", encoding="utf-8")
+
+            recorded: list[tuple[list[str], Path]] = []
+
+            def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                recorded.append((list(cmd), Path(kwargs["cwd"])))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(caller_dir)
+                self.assertEqual(diff_guides._resolve_db_path(Path("build/forever.sqlite")), db_file)
+
+                with (
+                    mock.patch.object(diff_guides, "_build_guides_supports_extended_flags", return_value=True),
+                    mock.patch.object(diff_guides, "_validate_with_repo_schema", return_value={}),
+                    mock.patch.object(diff_guides, "_git_info", return_value={"git_commit": "abc1234", "git_branch": "HEAD", "git_dirty": False}),
+                    mock.patch.object(diff_guides.QuestDBContext, "from_sqlite", return_value=QuestDBContext(db_commit="test-db")),
+                    mock.patch.object(diff_guides.subprocess, "run", side_effect=fake_run),
+                ):
+                    meta = diff_guides.compile_snapshot(
+                        Path("build/snapshots/_test"),
+                        repo_dir=worktree_dir,
+                        db_path=Path("build/forever.sqlite"),
+                        manifest_path=Path("custom_guides.json"),
+                        label="ref:v0.2.1",
+                        git_ref="v0.2.1",
+                        jobs=2,
+                        quiet=True,
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(len(recorded), 1)
+            cmd, cwd = recorded[0]
+            self.assertEqual(cwd, worktree_dir)
+            db_arg = Path(cmd[cmd.index("--db") + 1])
+            manifest_arg = Path(cmd[cmd.index("--manifest") + 1])
+            out_json_arg = Path(cmd[cmd.index("--out-json-dir") + 1])
+            metrics_arg = Path(cmd[cmd.index("--metrics-dir") + 1])
+
+            self.assertTrue(db_arg.is_absolute())
+            self.assertEqual(db_arg, db_file)
+            self.assertTrue(manifest_arg.is_absolute())
+            self.assertEqual(manifest_arg, manifest_file)
+            self.assertTrue(out_json_arg.is_absolute())
+            self.assertEqual(out_json_arg, caller_dir / "build" / "snapshots" / "_test" / "guides")
+            self.assertTrue(metrics_arg.is_absolute())
+            self.assertEqual(metrics_arg, caller_dir / "build" / "snapshots" / "_test" / "metrics")
+            self.assertEqual(Path(meta["db_path"]), db_file)
+
+    def test_compile_legacy_repo_resolves_relative_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp).resolve()
+            caller_dir = tmp_path / "main_repo"
+            worktree_dir = tmp_path / "legacy_wt"
+            (caller_dir / "build").mkdir(parents=True)
+            (worktree_dir / "pipeline").mkdir(parents=True)
+
+            db_file = caller_dir / "build" / "forever.sqlite"
+            db_file.write_bytes(b"")
+            manifest_file = caller_dir / "guides.json"
+            manifest_file.write_text(json.dumps({"guides": [{"id": "g1"}]}), encoding="utf-8")
+            (worktree_dir / "pipeline" / "build_guides.py").write_text("", encoding="utf-8")
+
+            recorded: list[tuple[list[str], Path]] = []
+
+            def fake_run(cmd: list[str], *args: Any, **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                recorded.append((list(cmd), Path(kwargs["cwd"])))
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(caller_dir)
+                with mock.patch.object(diff_guides.subprocess, "run", side_effect=fake_run):
+                    diff_guides._compile_legacy_repo(
+                        worktree_dir,
+                        Path("build/forever.sqlite"),
+                        Path("build/out_guides"),
+                        only=None,
+                        jobs=1,
+                        manifest_path=Path("guides.json"),
+                    )
+            finally:
+                os.chdir(old_cwd)
+
+            self.assertEqual(len(recorded), 1)
+            cmd, cwd = recorded[0]
+            self.assertEqual(cwd, worktree_dir)
+            self.assertEqual(Path(cmd[cmd.index("--db") + 1]), db_file)
+            self.assertEqual(Path(cmd[cmd.index("--manifest") + 1]), manifest_file)
 
 
 if __name__ == "__main__":

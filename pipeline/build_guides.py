@@ -190,22 +190,26 @@ def main() -> None:
     parser.add_argument("--jobs", type=int, default=1, help="Number of guides to compile in parallel (default: 1).")
     args = parser.parse_args()
 
-    db_path = args.db if args.db is not None else resolve_default_db(REPO_ROOT)
+    db_path = args.db.resolve() if args.db is not None else resolve_default_db(REPO_ROOT).resolve()
+    manifest_path = args.manifest.resolve()
+    out_json_dir = args.out_json_dir.resolve() if args.out_json_dir is not None else None
+    out_lua_dir = args.out_lua_dir.resolve() if args.out_lua_dir is not None else None
+    metrics_dir = args.metrics_dir.resolve() if args.metrics_dir is not None else None
 
-    manifest = json.loads(args.manifest.read_text(encoding="utf-8"))
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     entries = manifest.get("guides", [])
     if args.only:
         wanted = set(args.only)
         entries = [e for e in entries if e.get("id") in wanted]
         if not entries:
-            raise SystemExit(f"No guides in {args.manifest} matched --only {sorted(wanted)}")
+            raise SystemExit(f"No guides in {manifest_path} matched --only {sorted(wanted)}")
 
-    if args.out_json_dir is not None:
-        args.out_json_dir.mkdir(parents=True, exist_ok=True)
-    if args.out_lua_dir is not None and not args.no_lua:
-        args.out_lua_dir.mkdir(parents=True, exist_ok=True)
-    if args.metrics_dir is not None:
-        args.metrics_dir.mkdir(parents=True, exist_ok=True)
+    if out_json_dir is not None:
+        out_json_dir.mkdir(parents=True, exist_ok=True)
+    if out_lua_dir is not None and not args.no_lua:
+        out_lua_dir.mkdir(parents=True, exist_ok=True)
+    if metrics_dir is not None:
+        metrics_dir.mkdir(parents=True, exist_ok=True)
 
     jobs = max(1, int(args.jobs))
     if jobs == 1 or len(entries) <= 1:
@@ -215,10 +219,10 @@ def main() -> None:
                 len(entries),
                 entry,
                 db_path,
-                out_json_dir=args.out_json_dir,
-                out_lua_dir=args.out_lua_dir,
+                out_json_dir=out_json_dir,
+                out_lua_dir=out_lua_dir,
                 no_lua=args.no_lua,
-                metrics_dir=args.metrics_dir,
+                metrics_dir=metrics_dir,
                 capture=False,
             )
         return
@@ -233,10 +237,10 @@ def main() -> None:
                 len(entries),
                 entry,
                 db_path,
-                out_json_dir=args.out_json_dir,
-                out_lua_dir=args.out_lua_dir,
+                out_json_dir=out_json_dir,
+                out_lua_dir=out_lua_dir,
                 no_lua=args.no_lua,
-                metrics_dir=args.metrics_dir,
+                metrics_dir=metrics_dir,
                 capture=True,
             ): entry
             for i, entry in enumerate(entries, 1)
