@@ -2,7 +2,7 @@
 ## Title: ForeverGuide
 ## Notes: Lightweight compiled levelling guide & directional arrow for WoW: Forever
 ## Author: ForeverGuide
-## Version: 0.2.0
+## Version: 0.2.1
 ## SavedVariables: ForeverGuideTelemetryDB
 ## SavedVariablesPerCharacter: ForeverGuideCharDB
 

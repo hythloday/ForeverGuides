@@ -358,4 +358,89 @@ ns.ClearTelemetryDB()
 local cleared = ns.GetTelemetryStats()
 assert(cleared.sessions == 0 and cleared.trackPoints == 0, "ClearTelemetryDB should wipe all recorded data")
 
+-- 8. WoW 12.0+ / Interface 16001 secret values during combat must not crash TelemetryPoll or combat hooks
+do
+  local secretVals = {}
+  local origIsSecret = issecretvalue
+  local origMathMax = math.max
+  issecretvalue = function(v)
+    return v ~= nil and secretVals[v] == true
+  end
+  math.max = function(...)
+    local n = select("#", ...)
+    for i = 1, n do
+      local v = select(i, ...)
+      if issecretvalue(v) then
+        error("attempt to perform numeric conversion on a secret number value")
+      end
+    end
+    return origMathMax(...)
+  end
+
+  local SECRET_SPEED = 13.3737
+  local SECRET_TLVL = 99
+  local SECRET_GUID = "Creature-0-0-0-0-6-SECRET"
+  local SECRET_SUBZONE = "Secret Subzone"
+  local SECRET_AURA = { spellId = 15007, name = "Resurrection Sickness" }
+  secretVals[SECRET_SPEED] = true
+  secretVals[SECRET_TLVL] = true
+  secretVals[SECRET_GUID] = true
+  secretVals[SECRET_SUBZONE] = true
+  secretVals[SECRET_AURA] = true
+
+  -- Start fresh step & poll out of combat first to populate lastPoll / lastRec
+  state.mapId = 1429
+  state.x = 0.4800
+  state.y = 0.4300
+  state.speed = 7.0
+  state.combat = false
+  state.afk = false
+  state.subzone = "Northshire Valley"
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  ns.TelemetryPoll(state.now)
+
+  -- Enter combat where GetUnitSpeed, UnitLevel("target"), UnitGUID("target"), GetSubZoneText, UnitIsAFK return secret values
+  state.combat = true
+  state.speed = SECRET_SPEED
+  state.targetLevel = SECRET_TLVL
+  state.targetGuid = SECRET_GUID
+  state.subzone = SECRET_SUBZONE
+  local origUnitIsAFK = UnitIsAFK
+  local secretAfkToken = {}
+  secretVals[secretAfkToken] = true
+  UnitIsAFK = function() return secretAfkToken end
+
+  ns.TelemetryOnCombatStart()
+  for i = 1, 4 do
+    state.now = state.now + 0.5
+    state.y = state.y - 0.002
+    ns.TelemetryPoll(state.now)
+  end
+  ns.TelemetryOnCombatEnd(false)
+
+  -- Verify death / rez sickness check handles secret aura payload
+  local origGetAura = C_UnitAuras.GetPlayerAuraBySpellID
+  C_UnitAuras.GetPlayerAuraBySpellID = function() return SECRET_AURA end
+  state.now = state.now + 1.0
+  ns.TelemetryOnPlayerDead()
+  state.now = state.now + 2.0
+  state.ghost = false
+  ns.TelemetryOnPlayerAliveOrUnghost()
+
+  -- Restore globals before assertions
+  UnitIsAFK = origUnitIsAFK
+  C_UnitAuras.GetPlayerAuraBySpellID = origGetAura
+  math.max = origMathMax
+  issecretvalue = origIsSecret
+
+  local s2 = ForeverGuideTelemetryDB.sessions[1]
+  assert(s2 and #s2.combats == 1, "Expected 1 combat recorded under secret values")
+  assert(s2.combats[1].tLvl == nil and s2.combats[1].tNpc == nil,
+    "Secret target level/GUID must be discarded instead of stored or crashing")
+  assert(s2.steps[1].idleSec == 0,
+    "Secret UnitIsAFK value must not trigger false AFK idle time, got " .. tostring(s2.steps[1].idleSec))
+  assert(s2.deaths[1] and s2.deaths[1].rezSick == false,
+    "Secret aura table must safely evaluate to rezSick=false")
+end
+
 print("ALL TELEMETRY TESTS PASSED")

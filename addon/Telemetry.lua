@@ -52,36 +52,48 @@ local function round4(v)
   return math.floor(v * 10000 + 0.5) / 10000
 end
 
+local function isSecret(v)
+  return v ~= nil and issecretvalue ~= nil and issecretvalue(v) == true
+end
+
 local function safeBool(fn, ...)
   if not fn then return false end
   local ok, res = pcall(fn, ...)
-  if not ok then return false end
+  if not ok or isSecret(res) then return false end
   return res and true or false
 end
 
 local function safeNum(fn, ...)
   if not fn then return nil end
   local ok, res = pcall(fn, ...)
-  if not ok or type(res) ~= "number" then return nil end
+  if not ok or isSecret(res) or type(res) ~= "number" then return nil end
+  return res
+end
+
+local function safeStr(fn, ...)
+  if not fn then return "" end
+  local ok, res = pcall(fn, ...)
+  if not ok or isSecret(res) or type(res) ~= "string" then return "" end
   return res
 end
 
 local function extractCreatureNpcId(guid)
-  if type(guid) ~= "string" then return nil end
-  if issecretvalue and issecretvalue(guid) then return nil end
+  if isSecret(guid) or type(guid) ~= "string" then return nil end
   local idStr = guid:match("^Creature%-%d+%-%d+%-%d+%-%d+%-(%d+)%-")
   return idStr and tonumber(idStr) or nil
 end
 
 local function getNpcId(unit)
   if not UnitGUID then return nil end
-  return extractCreatureNpcId(UnitGUID(unit))
+  local ok, guid = pcall(UnitGUID, unit)
+  if not ok then return nil end
+  return extractCreatureNpcId(guid)
 end
 
 local function getSubZone()
-  local sz = (GetSubZoneText and GetSubZoneText()) or ""
-  if sz == "" and GetRealZoneText then
-    sz = GetRealZoneText() or ""
+  local sz = safeStr(GetSubZoneText)
+  if sz == "" then
+    sz = safeStr(GetRealZoneText)
   end
   return sz
 end
@@ -89,13 +101,13 @@ end
 local function hasRezSickness()
   if C_UnitAuras and C_UnitAuras.GetPlayerAuraBySpellID then
     local ok, aura = pcall(C_UnitAuras.GetPlayerAuraBySpellID, REZ_SICKNESS_SPELL_ID)
-    if ok and aura then return true end
+    if ok and not isSecret(aura) and aura then return true end
   end
   if UnitDebuff then
     for i = 1, 40 do
-      local name, _, _, _, _, _, _, _, _, spellId = UnitDebuff("player", i)
-      if not name then break end
-      if spellId == REZ_SICKNESS_SPELL_ID or name == "Resurrection Sickness" then
+      local ok, name, _, _, _, _, _, _, _, _, spellId = pcall(UnitDebuff, "player", i)
+      if not ok or isSecret(name) or not name then break end
+      if (not isSecret(spellId) and spellId == REZ_SICKNESS_SPELL_ID) or name == "Resurrection Sickness" then
         return true
       end
     end
@@ -107,12 +119,22 @@ local tmpVec = CreateVector2D and CreateVector2D(0, 0) or { x = 0, y = 0 }
 local tmpCorner0 = CreateVector2D and CreateVector2D(0, 0) or { x = 0, y = 0 }
 local tmpCorner1 = CreateVector2D and CreateVector2D(1, 1) or { x = 1, y = 1 }
 
+local function safePlayerPos()
+  local pm, px, py = ns.GetPlayerPos()
+  if isSecret(pm) or isSecret(px) or isSecret(py) then
+    return nil, nil, nil
+  end
+  return pm, px, py
+end
+
 local function getWorldPos(mapId, x, y)
   if not mapId or not x or not y then return nil, nil, nil end
+  if isSecret(mapId) or isSecret(x) or isSecret(y) then return nil, nil, nil end
   if C_Map and C_Map.GetWorldPosFromMapPos then
     tmpVec.x, tmpVec.y = x, y
     local ok, cont, wp = pcall(C_Map.GetWorldPosFromMapPos, mapId, tmpVec)
-    if ok and cont and wp and wp.x and wp.y then
+    if ok and not isSecret(cont) and not isSecret(wp) and cont and wp
+      and not isSecret(wp.x) and not isSecret(wp.y) and wp.x and wp.y then
       return cont, wp.x, wp.y
     end
   end
@@ -227,8 +249,8 @@ end
 local function getQuestTimeLimit(questId)
   if not questId then return nil end
   if C_QuestLog and C_QuestLog.GetTimeAllowed then
-    local ok, totalTime = pcall(C_QuestLog.GetTimeAllowed, questId)
-    if ok and type(totalTime) == "number" and totalTime > 0 then
+    local totalTime = safeNum(C_QuestLog.GetTimeAllowed, questId)
+    if totalTime and totalTime > 0 then
       return math.floor(totalTime + 0.5)
     end
   end
@@ -560,7 +582,7 @@ local function finishActiveStep(now, manualSkipped, partial)
 end
 
 local function startActiveStep(sess, guide, step, arrowTarget, now)
-  local pm, px, py = ns.GetPlayerPos()
+  local pm, px, py = safePlayerPos()
   if pm then recordMapMeta(pm) end
   local db = ns.InitDB()
   local counts = summarizeStepTasks(step)
@@ -679,7 +701,7 @@ local function logQuestEvent(ev, data)
   local now = getNow()
   runtime.lastActiveTs = now
 
-  local pm, px, py = ns.GetPlayerPos()
+  local pm, px, py = safePlayerPos()
   if pm then recordMapMeta(pm) end
   local rec = {
     t = relTime(now),
@@ -705,6 +727,7 @@ end
 
 function ns.TelemetryOnQuestAccepted(arg1, arg2)
   if not ns.IsTelemetryEnabled() then return end
+  if isSecret(arg1) or isSecret(arg2) then return end
   local questId = (type(arg2) == "number" and arg2) or arg1
   if type(questId) ~= "number" or questId <= 0 then return end
   local timeLimit = getQuestTimeLimit(questId)
@@ -723,8 +746,8 @@ end
 
 function ns.TelemetryOnQuestTurnedIn(questId, xpReward, moneyReward)
   if not ns.IsTelemetryEnabled() then return end
-  if type(questId) ~= "number" or questId <= 0 then return end
-  local xp = (type(xpReward) == "number") and xpReward or nil
+  if isSecret(questId) or type(questId) ~= "number" or questId <= 0 then return end
+  local xp = (not isSecret(xpReward) and type(xpReward) == "number") and xpReward or nil
   local tdb = ns.InitTelemetryDB()
   if xp and xp > 0 then
     local qm = tdb.questMeta[questId] or {}
@@ -843,11 +866,11 @@ function ns.TelemetryOnCombatStart()
   if not sess then return end
   local now = getNow()
   runtime.lastActiveTs = now
-  local pm, px, py = ns.GetPlayerPos()
+  local pm, px, py = safePlayerPos()
   if pm then recordMapMeta(pm) end
   local tLvl = nil
   local tNpc = nil
-  if UnitExists and UnitExists("target") and UnitCanAttack and UnitCanAttack("player", "target") then
+  if safeBool(UnitExists, "target") and safeBool(UnitCanAttack, "player", "target") then
     tLvl = safeNum(UnitLevel, "target")
     tNpc = getNpcId("target")
   end
@@ -903,7 +926,7 @@ function ns.TelemetryOnPlayerDead()
   end
   closeTrackSegment()
 
-  local pm, px, py = ns.GetPlayerPos()
+  local pm, px, py = safePlayerPos()
   if pm then recordMapMeta(pm) end
   local st = runtime.activeStep
   local isDs = st and st.kind == "death_skip" or false
@@ -939,7 +962,7 @@ function ns.TelemetryOnPlayerAliveOrUnghost()
   local d = runtime.curDeath
   if not d then return end
   local now = getNow()
-  local pm, px, py = ns.GetPlayerPos()
+  local pm, px, py = safePlayerPos()
   if pm then recordMapMeta(pm) end
   local isGhost = safeBool(UnitIsGhost, "player")
 
@@ -979,7 +1002,7 @@ function ns.TelemetryPoll(now)
   runtime.lastPollTs = now
   sess.endedAt = getEpoch()
 
-  local pm, px, py = ns.GetPlayerPos()
+  local pm, px, py = safePlayerPos()
   local onTaxi = safeBool(UnitOnTaxi, "player")
 
   -- 1. Handle taxi start / end -> log zone_transit and keep flight paths out of walkable tracks

@@ -11,10 +11,13 @@ end
 function ns.GetPlayerPos()
   if not C_Map or not C_Map.GetBestMapForUnit then return nil, nil, nil end
   local mapId = C_Map.GetBestMapForUnit("player")
-  if not mapId then return nil, nil, nil end
+  if not mapId or (issecretvalue and issecretvalue(mapId)) then return nil, nil, nil end
   local pos = C_Map.GetPlayerMapPosition(mapId, "player")
-  if not pos then return mapId, nil, nil end
+  if not pos or (issecretvalue and issecretvalue(pos)) then return mapId, nil, nil end
   local x, y = pos:GetXY()
+  if issecretvalue and (issecretvalue(x) or issecretvalue(y)) then
+    return mapId, nil, nil
+  end
   return mapId, x, y
 end
 
