@@ -6,7 +6,8 @@ Optimizes a precedence-feasible permutation of QuestGraph event nodes to minimiz
 
 All terms are expressed in seconds.
 Uses multi-start topological construction + multi-neighborhood local search
-(1-opt relocate, logical-stop Or-opt, precedence-feasible 2-opt) + deterministic ILS.
+(logical-stop Or-opt, precedence-feasible 2-opt, 1-opt relocate, coupled camp-coalesce)
++ deterministic ILS.
 """
 
 from __future__ import annotations
@@ -901,10 +902,242 @@ def local_search(
                 node_improved = True
                 break
 
+        if node_improved:
+            continue
+
+        # --- Neighborhood 4: Coupled Camp-Coalesce (merge non-adjacent overlapping camps with chain cascade) ---
+        camp_stop_idxs = [si for si, (a, b) in enumerate(stops) if nodes[best_tour[a]].hub_id is None]
+        if len(camp_stop_idxs) >= 2:
+            best_cand: list[int] | None = None
+            best_cand_cost = best_cost - eps
+
+            for ia in range(len(camp_stop_idxs)):
+                sa_a, sa_b = stops[camp_stop_idxs[ia]]
+                sa_nodes = best_tour[sa_a : sa_b + 1]
+                for ib in range(ia + 1, len(camp_stop_idxs)):
+                    sb_a, sb_b = stops[camp_stop_idxs[ib]]
+                    sb_nodes = best_tour[sb_a : sb_b + 1]
+                    if not any(v in overlaps[u] for u in sa_nodes for v in sb_nodes):
+                        continue
+
+                    cand1 = _build_defer_coalesce(graph, best_tour, pos, sa_nodes, sb_nodes, sb_b)
+                    if cand1 is not None:
+                        c1 = _fast_cost(graph, cand1, start_level, start_map_id)
+                        if c1 < best_cand_cost:
+                            best_cand_cost = c1
+                            best_cand = cand1
+
+                    cand2 = _build_pull_coalesce(graph, best_tour, pos, sa_nodes, sb_nodes, sa_a)
+                    if cand2 is not None:
+                        c2 = _fast_cost(graph, cand2, start_level, start_map_id)
+                        if c2 < best_cand_cost:
+                            best_cand_cost = c2
+                            best_cand = cand2
+
+            if best_cand is not None:
+                best_tour = best_cand
+                best_cost = best_cand_cost
+                improved = True
+
         if not improved:
             break
 
     return best_tour, best_cost
+
+
+COALESCE_MAX_CASCADE = 10
+
+
+def _collect_downstream_cascade(
+    graph: QuestGraph,
+    pos: list[int],
+    seed_nodes: list[int],
+    limit_pos: int,
+) -> set[int]:
+    """Collect all nodes at pos <= limit_pos that must stay after seed_nodes (AND + OR succs)."""
+    cascade: set[int] = set(seed_nodes)
+    queue = list(seed_nodes)
+    succs = graph.succs
+    or_succs = graph.or_succs
+    while queue:
+        u = queue.pop()
+        for s in succs[u]:
+            if s not in cascade and pos[s] <= limit_pos:
+                cascade.add(s)
+                queue.append(s)
+        for dep, grp in or_succs[u]:
+            if dep not in cascade and pos[dep] <= limit_pos:
+                if not any(p not in cascade and pos[p] < pos[dep] for p in grp):
+                    cascade.add(dep)
+                    queue.append(dep)
+    return cascade - set(seed_nodes)
+
+
+def _collect_upstream_cascade(
+    graph: QuestGraph,
+    pos: list[int],
+    seed_nodes: list[int],
+    limit_pos: int,
+) -> set[int]:
+    """Collect all nodes at pos >= limit_pos that must stay before seed_nodes (AND + OR preds)."""
+    cascade: set[int] = set(seed_nodes)
+    queue = list(seed_nodes)
+    preds = graph.preds
+    or_preds = graph.or_preds
+    while queue:
+        u = queue.pop()
+        for p in preds[u]:
+            if p not in cascade and pos[p] >= limit_pos:
+                cascade.add(p)
+                queue.append(p)
+        for grp in or_preds[u]:
+            if not any(p in cascade or pos[p] < limit_pos for p in grp):
+                earliest = min(grp, key=lambda p: pos[p])
+                cascade.add(earliest)
+                queue.append(earliest)
+    return cascade - set(seed_nodes)
+
+
+def _build_defer_coalesce(
+    graph: QuestGraph,
+    tour: list[int],
+    pos: list[int],
+    sa_nodes: list[int],
+    sb_nodes: list[int],
+    sb_end: int,
+) -> list[int] | None:
+    """Defer compatible camp subset U <= sa_nodes to merge into sb_nodes, cascading blocked descendants."""
+    overlaps = graph.camp_overlap
+    sb_set = set(sb_nodes)
+    u_nodes = [
+        u for u in sa_nodes
+        if all(v in overlaps[u] for v in sb_nodes) and not (graph.descendants[u] & sb_set)
+    ]
+    if not u_nodes:
+        return None
+    u_set = set(u_nodes)
+    desc_set = _collect_downstream_cascade(graph, pos, u_nodes, sb_end)
+    if (desc_set & sb_set) or len(desc_set) > COALESCE_MAX_CASCADE:
+        return None
+
+    moved = u_set | desc_set
+    rest = [x for x in tour if x not in moved]
+    anchor_idx = rest.index(sb_nodes[-1]) + 1
+    work = rest[:anchor_idx] + u_nodes + rest[anchor_idx:]
+    min_after_camp = anchor_idx + len(u_nodes)
+
+    desc_ordered = [x for x in tour if x in desc_set]
+    nodes = graph.nodes
+    preds = graph.preds
+    succs = graph.succs
+    or_preds = graph.or_preds
+    or_succs = graph.or_succs
+    for d in desc_ordered:
+        wpos = {node_id: idx for idx, node_id in enumerate(work)}
+        lo = min_after_camp
+        for p in preds[d]:
+            if p in wpos and wpos[p] + 1 > lo:
+                lo = wpos[p] + 1
+        for grp in or_preds[d]:
+            present = [wpos[p] for p in grp if p in wpos]
+            if present:
+                earliest_p = min(present)
+                if earliest_p + 1 > lo:
+                    lo = earliest_p + 1
+        hi = len(work)
+        for s in succs[d]:
+            if s in wpos and wpos[s] < hi:
+                hi = wpos[s]
+        for dep, grp in or_succs[d]:
+            if dep in wpos:
+                other_ok = any(p != d and p in wpos and wpos[p] < wpos[dep] for p in grp)
+                if not other_ok and wpos[dep] < hi:
+                    hi = wpos[dep]
+        if lo > hi:
+            return None
+
+        ins = lo
+        dhub = nodes[d].hub_id
+        if dhub is not None:
+            for k in range(lo, hi):
+                if nodes[work[k]].hub_id == dhub:
+                    ins = k
+                    break
+            else:
+                if lo > 0 and nodes[work[lo - 1]].hub_id == dhub:
+                    ins = lo
+        work.insert(ins, d)
+
+    return work if is_tour_feasible(graph, work) else None
+
+
+def _build_pull_coalesce(
+    graph: QuestGraph,
+    tour: list[int],
+    pos: list[int],
+    sa_nodes: list[int],
+    sb_nodes: list[int],
+    sa_start: int,
+) -> list[int] | None:
+    """Pull compatible camp subset V <= sb_nodes earlier to merge into sa_nodes, cascading blocked ancestors."""
+    overlaps = graph.camp_overlap
+    sa_set = set(sa_nodes)
+    v_nodes = [
+        v for v in sb_nodes
+        if all(u in overlaps[v] for u in sa_nodes) and not (graph.ancestors[v] & sa_set)
+    ]
+    if not v_nodes:
+        return None
+    v_set = set(v_nodes)
+    anc_set = _collect_upstream_cascade(graph, pos, v_nodes, sa_start)
+    if (anc_set & sa_set) or len(anc_set) > COALESCE_MAX_CASCADE:
+        return None
+
+    moved = v_set | anc_set
+    work = [x for x in tour if x not in moved]
+    anc_ordered = [x for x in tour if x in anc_set]
+    nodes = graph.nodes
+    preds = graph.preds
+    succs = graph.succs
+    or_preds = graph.or_preds
+    or_succs = graph.or_succs
+    for a in anc_ordered:
+        wpos = {node_id: idx for idx, node_id in enumerate(work)}
+        sa_cur = wpos[sa_nodes[0]]
+        lo = 0
+        for p in preds[a]:
+            if p in wpos and wpos[p] + 1 > lo:
+                lo = wpos[p] + 1
+        for grp in or_preds[a]:
+            present = [wpos[p] for p in grp if p in wpos]
+            if present:
+                earliest_p = min(present)
+                if earliest_p + 1 > lo:
+                    lo = earliest_p + 1
+        hi = sa_cur
+        for s in succs[a]:
+            if s in wpos and wpos[s] < hi:
+                hi = wpos[s]
+        for dep, grp in or_succs[a]:
+            if dep in wpos:
+                other_ok = any(p != a and p in wpos and wpos[p] < wpos[dep] for p in grp)
+                if not other_ok and wpos[dep] < hi:
+                    hi = wpos[dep]
+        if lo > hi:
+            return None
+
+        ins = hi
+        ahub = nodes[a].hub_id
+        if ahub is not None:
+            for k in range(hi - 1, lo - 1, -1):
+                if nodes[work[k]].hub_id == ahub:
+                    ins = k + 1
+                    break
+        work.insert(ins, a)
+
+    ins_v = work.index(sa_nodes[-1]) + 1
+    work[ins_v:ins_v] = v_nodes
+    return work if is_tour_feasible(graph, work) else None
 
 
 def _can_reverse_stop_slices(

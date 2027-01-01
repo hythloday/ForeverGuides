@@ -2776,6 +2776,97 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
             )
         db.conn.close()
 
+    def test_camp_coalesce_escapes_coupled_chain_local_optimum(self) -> None:
+        """Neighborhood 4 merges overlapping camps separated by pinned turn-ins/accepts while respecting hard prereqs."""
+        from graph import build_quest_graph
+        from solver import evaluate_tour, is_tour_feasible, local_search, partition_logical_stops
+
+        def make_q(
+            qid: int,
+            starter_pos: tuple[float, float],
+            finisher_pos: tuple[float, float],
+            camp_pos: tuple[float, float] | None,
+            *,
+            prereq_single: list[int] | None = None,
+            npcs: set[int] | None = None,
+        ) -> compiler.QuestInfo:
+            objs = []
+            tnpcs = set(npcs or {qid * 10})
+            if camp_pos is not None:
+                objs.append(
+                    compiler.ObjectiveInfo(
+                        quest_id=qid, obj_order=1, obj_type="creature", entity_id=next(iter(tnpcs)),
+                        label=f"Kill Mob {qid}", map_id=WESTFALL_MAP_ID,
+                        target_npcs=tnpcs, centroid=camp_pos, spawns=[camp_pos],
+                    )
+                )
+            return compiler.QuestInfo(
+                id=qid, name=f"Quest {qid}", required_level=1, quest_level=5,
+                required_races=0, required_classes=0, faction="Alliance", xp=500,
+                starter_type="npc", starter_id=qid, starter_name=f"Starter {qid}",
+                starter_pos=starter_pos, starter_map_id=WESTFALL_MAP_ID,
+                finisher_type="npc", finisher_id=qid, finisher_name=f"Finisher {qid}",
+                finisher_pos=finisher_pos, finisher_map_id=WESTFALL_MAP_ID,
+                prereq_single=list(prereq_single or []),
+                objectives=objs, target_npcs=tnpcs if camp_pos else set(),
+                camp_spawns=[camp_pos] if camp_pos else [],
+                camp_centroid=camp_pos,
+                is_auto_complete=(camp_pos is None),
+            )
+
+        # Hub A at (0.20, 0.50), Hub B at (0.80, 0.50), Shared Cave at (0.50, 0.80), Far Camp at (0.50, 0.20).
+        # Q1 (Hub A -> Cave -> Hub A), Q2 (Hub A -> Far Camp -> Hub B), Q3 (Hub B -> Cave -> Hub B),
+        # Q4 (Hub B -> Cave -> Hub B, prereq Q3 — MUST stay after Q3 turnin!).
+        hub_a = (0.20, 0.50)
+        hub_b = (0.80, 0.50)
+        cave = (0.50, 0.80)
+        far_camp = (0.50, 0.20)
+        quests = {
+            1: make_q(1, hub_a, hub_a, cave, npcs={100}),
+            2: make_q(2, hub_a, hub_b, far_camp, npcs={200}),
+            3: make_q(3, hub_b, hub_b, cave, npcs={100}),
+            4: make_q(4, hub_b, hub_b, cave, prereq_single=[3], npcs={100}),
+            5: make_q(5, hub_b, hub_a, None),  # Delivery back to Hub A at end so Hub A is revisited!
+        }
+        g = build_quest_graph(quests, WESTFALL_MAP_ID)
+        lu = g.node_lookup
+
+        # Construct a trapped split tour where Q1's cave camp is separated from Q3's cave camp by T1 at Hub A:
+        # [A1, A2] -> [C1 (cave!)] -> [T1 (Hub A)] -> [C2 (far)] -> [T2, A3, A5 (Hub B)] -> [C3 (cave!)] -> [T3, A4 (Hub B)] -> [C4 (cave!)] -> [T4 (Hub B)] -> [T5 (Hub A)]
+        trapped_tour = [
+            lu[(1, "accept")], lu[(2, "accept")],
+            lu[(1, "camp")],
+            lu[(1, "turnin")],
+            lu[(2, "camp")],
+            lu[(2, "turnin")], lu[(3, "accept")], lu[(5, "accept")],
+            lu[(3, "camp")],
+            lu[(3, "turnin")], lu[(4, "accept")],
+            lu[(4, "camp")],
+            lu[(4, "turnin")],
+            lu[(5, "turnin")],
+        ]
+        self.assertTrue(is_tour_feasible(g, trapped_tour))
+        m_before = evaluate_tour(g, trapped_tour, start_level=5)
+
+        improved_tour, improved_cost = local_search(g, trapped_tour, start_level=5, max_rounds=20)
+        self.assertTrue(is_tour_feasible(g, improved_tour))
+        self.assertLess(improved_cost, m_before.total_cost)
+
+        # Q1's camp and Q3's camp should now be merged into the same cave logical stop!
+        stops = partition_logical_stops(g, improved_tour)
+        camp_stop_sets = [
+            {g.nodes[improved_tour[k]].quest_id for k in range(a, b + 1)}
+            for a, b in stops
+            if g.nodes[improved_tour[a]].hub_id is None
+        ]
+        self.assertTrue(
+            any({1, 3}.issubset(s) for s in camp_stop_sets),
+            f"Expected Q1 and Q3 to coalesce into one cave stop, got {camp_stop_sets}",
+        )
+        # Hard precedence Q3 -> Q4 must still be strictly respected (C4 after T3 -> A4)
+        self.assertLess(improved_tour.index(lu[(3, "turnin")]), improved_tour.index(lu[(4, "accept")]))
+        self.assertLess(improved_tour.index(lu[(4, "accept")]), improved_tour.index(lu[(4, "camp")]))
+
 
 if __name__ == "__main__":
     unittest.main()
