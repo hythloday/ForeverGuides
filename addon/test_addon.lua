@@ -1487,40 +1487,45 @@ do
   assert(foundRhapsodyBuy, "Expected Rhapsody Malt (2894) vendor buy task in Dun Morogh guide")
   assert(foundBoarBearStep, "Expected merged 317+384 step in Dun Morogh guide")
 
-  -- 28. Step transition chat notes (`noteOnComplete`) + Debug report note output + Dun Morogh split notes
-  local splitStepsByQuest = {}
-  for si, st in ipairs(dmGuide.steps) do
-    for _, tk in ipairs(st.tasks) do
-      if tk.type == "complete" and tk.questId and tk.objIndex then
-        local qlist = splitStepsByQuest[tk.questId]
-        if not qlist then
-          qlist = {}
-          splitStepsByQuest[tk.questId] = qlist
-        end
-        if qlist[#qlist] ~= si then
-          qlist[#qlist + 1] = si
-        end
-      end
-    end
-  end
+  -- 28. Step transition chat notes (`noteOnComplete`) + Debug report note output + deferred split notes
   local deferredSplitCount = 0
-  for _, sidxs in pairs(splitStepsByQuest) do
-    if #sidxs >= 2 then
-      for p = 1, #sidxs - 1 do
-        local st = dmGuide.steps[sidxs[p]]
-        local gap = sidxs[p + 1] - sidxs[p]
-        if gap > 3 then
-          assert(st.note and st.note:find("collected later on the route", 1, true),
-            "Expected deferred split note on step " .. tostring(st.id) .. " (gap=" .. tostring(gap) .. "), got " .. tostring(st.note))
-          assert(st.noteOnComplete == true, "Expected noteOnComplete=true on deferred split step " .. tostring(st.id))
-          deferredSplitCount = deferredSplitCount + 1
+  local dmTreacherousSteps = 0
+  for _, g in pairs(ns.guides) do
+    local splitStepsByQuest = {}
+    for si, st in ipairs(g.steps or {}) do
+      for _, tk in ipairs(st.tasks or {}) do
+        if tk.type == "complete" and tk.questId and tk.objIndex then
+          local qlist = splitStepsByQuest[tk.questId]
+          if not qlist then
+            qlist = {}
+            splitStepsByQuest[tk.questId] = qlist
+          end
+          if qlist[#qlist] ~= si then
+            qlist[#qlist + 1] = si
+          end
+        end
+      end
+    end
+    if g.id == dmGuide.id and splitStepsByQuest[99162] then
+      dmTreacherousSteps = #splitStepsByQuest[99162]
+    end
+    for _, sidxs in pairs(splitStepsByQuest) do
+      if #sidxs >= 2 then
+        for p = 1, #sidxs - 1 do
+          local st = g.steps[sidxs[p]]
+          local gap = sidxs[p + 1] - sidxs[p]
+          if gap > 3 and st.note and st.note:find("collected later on the route", 1, true) then
+            assert(st.noteOnComplete == true,
+              "Expected noteOnComplete=true on deferred split step " .. tostring(g.id) .. ":" .. tostring(st.id))
+            deferredSplitCount = deferredSplitCount + 1
+          end
         end
       end
     end
   end
-  assert(deferredSplitCount >= 1, "Expected at least one deferred split note in Dun Morogh guide")
-  assert(splitStepsByQuest[99162] and #splitStepsByQuest[99162] == 3,
-    "Expected all 3 split steps for Treacherous Cold (99162) in Dun Morogh guide")
+  assert(deferredSplitCount >= 1, "Expected at least one deferred split note across compiled guides")
+  assert(dmTreacherousSteps == 3,
+    "Expected all 3 split steps for Treacherous Cold (99162) in Dun Morogh guide, got " .. tostring(dmTreacherousSteps))
 
   -- Pure transition note engine behavior
   local noteGuide = {

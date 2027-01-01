@@ -430,6 +430,7 @@ def check_guide_invariants(
         accept_events: dict[int, list[tuple[int, str, str, dict[str, Any], bool]]] = defaultdict(list)
         complete_events: dict[int, list[tuple[int, str, str, dict[str, Any], int | None, bool]]] = defaultdict(list)
         turnin_events: dict[int, list[tuple[int, str, str, dict[str, Any], bool]]] = defaultdict(list)
+        helper_turnin_parent: dict[int, int] = {}
 
         global_seq = 0
         active_core: set[int] = set()
@@ -453,6 +454,8 @@ def check_guide_invariants(
                         complete_events[qid].append((global_seq, gid, step.id, eff_oi, t.obj_index, is_cond))
                     elif t.type == "turnin":
                         turnin_events[qid].append((global_seq, gid, step.id, eff_oi, is_cond))
+                        if t.raw.get("repeatable") and t.raw.get("parentQuestId"):
+                            helper_turnin_parent[qid] = int(t.raw["parentQuestId"])
                         active_core.discard(qid)
 
                     if len(active_core) > QUEST_LOG_CAP and gid not in overflow_reported_guides:
@@ -558,15 +561,24 @@ def check_guide_invariants(
                         )
                     )
                 elif first_acc is None and qid not in (toi.get("questsActive") or []):
-                    results[tgid].append(
-                        _make_violation(
-                            "turnin_without_accept",
-                            "warning",
-                            f"Quest {qlabel(qid)} turned in at {tsid} without prior accept or questsActive guard",
-                            step_id=tsid,
-                            quest_id=qid,
+                    parent_qid = helper_turnin_parent.get(qid)
+                    parent_ok = (
+                        parent_qid is not None
+                        and (
+                            parent_qid in (toi.get("questsActive") or [])
+                            or (accept_events.get(parent_qid) and accept_events[parent_qid][0][0] < tseq)
                         )
                     )
+                    if not parent_ok:
+                        results[tgid].append(
+                            _make_violation(
+                                "turnin_without_accept",
+                                "warning",
+                                f"Quest {qlabel(qid)} turned in at {tsid} without prior accept or questsActive guard",
+                                step_id=tsid,
+                                quest_id=qid,
+                            )
+                        )
 
             # Prerequisite ordering checks (when DB is available)
             if db is not None and first_acc is not None:
