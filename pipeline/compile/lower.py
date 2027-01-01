@@ -98,6 +98,91 @@ def _dist(a: tuple[float, float], b: tuple[float, float]) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
+def _build_complete_tasks(
+    q: Any,
+    obj_indices: tuple[int, ...] | None,
+    *,
+    map_id: int,
+    faction: str,
+    skip_grey: bool,
+    opt_chain_qids: set[int],
+    make_only_if_fn: Any,
+) -> list[dict[str, Any]]:
+    """Build standard `complete` task dict(s) for a quest's objective group (camp or hub talk)."""
+    tasks: list[dict[str, Any]] = []
+    if obj_indices is not None:
+        oi = make_only_if_fn(q, faction, skip_grey=skip_grey)
+        if q.id in opt_chain_qids:
+            oi = add_quests_active(oi, q.id)
+        obj_by_order = {o.obj_order: o for o in q.objectives}
+        for obj_order in obj_indices:
+            o = obj_by_order.get(obj_order)
+            if not o:
+                continue
+            t: dict[str, Any] = {
+                "type": "complete",
+                "questId": q.id,
+                "objIndex": o.obj_order,
+                "label": o.label or f"Complete [{q.name}]",
+            }
+            if o.arrow_label and o.arrow_label != t["label"]:
+                t["arrowLabel"] = o.arrow_label
+            if o.centroid:
+                twp: dict[str, Any] = {"mapId": map_id, "x": o.centroid[0], "y": o.centroid[1]}
+                if o.spots:
+                    twp["spots"] = [[s[0], s[1]] for s in o.spots]
+                t["waypoint"] = twp
+            if o.target_npcs:
+                t["npcIds"] = sorted(o.target_npcs)[:6]
+            if oi:
+                t["onlyIf"] = dict(oi)
+            tasks.append(t)
+        return tasks
+
+    t = {
+        "type": "complete",
+        "questId": q.id,
+        "label": q.objectives[0].label if len(q.objectives) == 1 else f"Complete [{q.name}]",
+    }
+    if len(q.objectives) == 1:
+        albl = q.objectives[0].arrow_label
+        if albl and albl != t["label"]:
+            t["arrowLabel"] = albl
+    elif len(q.objectives) > 1:
+        obj_labels = [o.label for o in q.objectives if o.label]
+        if obj_labels:
+            t["objectives"] = obj_labels
+        obj_arrow_labels = [o.arrow_label or o.label for o in q.objectives]
+        if obj_arrow_labels and obj_arrow_labels != obj_labels:
+            t["objectiveArrowLabels"] = obj_arrow_labels
+        comb_arrow = combine_effort_labels(obj_arrow_labels)
+        if comb_arrow and comb_arrow != t["label"]:
+            t["arrowLabel"] = comb_arrow
+        obj_wps: list[dict[str, Any]] = []
+        for o in q.objectives:
+            if o.centroid:
+                owp: dict[str, Any] = {"mapId": map_id, "x": o.centroid[0], "y": o.centroid[1]}
+                if o.spots:
+                    owp["spots"] = [[s[0], s[1]] for s in o.spots]
+                obj_wps.append(owp)
+        if len(obj_wps) == len(q.objectives):
+            t["objectiveWaypoints"] = obj_wps
+    if q.camp_centroid:
+        twp = {"mapId": map_id, "x": q.camp_centroid[0], "y": q.camp_centroid[1]}
+        if q.camp_spots:
+            twp["spots"] = [[s[0], s[1]] for s in q.camp_spots]
+        t["waypoint"] = twp
+    if q.target_npcs:
+        t["npcIds"] = sorted(q.target_npcs)[:6]
+    oi = make_only_if_fn(q, faction, skip_grey=skip_grey)
+    if q.id in opt_chain_qids:
+        oi = add_quests_active(oi, q.id)
+    if oi:
+        t["onlyIf"] = oi
+    tasks.append(t)
+    return tasks
+
+
 def lower_tour_to_guide(
     graph: QuestGraph,
     tour: list[int],
@@ -373,6 +458,20 @@ def lower_tour_to_guide(
                     tasks.append(ht)
                     hub_pts.append(h.finisher_pos)
 
+                elif nd.kind == "talk":
+                    tasks.extend(
+                        _build_complete_tasks(
+                            q,
+                            nd.obj_indices,
+                            map_id=map_id,
+                            faction=faction,
+                            skip_grey=skip_grey,
+                            opt_chain_qids=opt_chain_qids,
+                            make_only_if_fn=make_only_if_fn,
+                        )
+                    )
+                    hub_pts.append(nd.pos)
+
             cx = round(sum(p[0] for p in hub_pts) / len(hub_pts), 4)
             cy = round(sum(p[1] for p in hub_pts) / len(hub_pts), 4)
             hub_pos = (cx, cy)
@@ -591,75 +690,18 @@ def lower_tour_to_guide(
                     if oi:
                         t["onlyIf"] = oi
                     tasks.append(t)
-                elif obj_indices is not None:
-                    oi = make_only_if_fn(q, faction, skip_grey=skip_grey)
-                    if q.id in opt_chain_qids:
-                        oi = add_quests_active(oi, q.id)
-                    obj_by_order = {o.obj_order: o for o in q.objectives}
-                    for obj_order in obj_indices:
-                        o = obj_by_order.get(obj_order)
-                        if not o:
-                            continue
-                        t = {
-                            "type": "complete",
-                            "questId": q.id,
-                            "objIndex": o.obj_order,
-                            "label": o.label or f"Complete [{q.name}]",
-                        }
-                        if o.arrow_label and o.arrow_label != t["label"]:
-                            t["arrowLabel"] = o.arrow_label
-                        if o.centroid:
-                            twp = {"mapId": map_id, "x": o.centroid[0], "y": o.centroid[1]}
-                            if o.spots:
-                                twp["spots"] = [[s[0], s[1]] for s in o.spots]
-                            t["waypoint"] = twp
-                        if o.target_npcs:
-                            t["npcIds"] = sorted(o.target_npcs)[:6]
-                        if oi:
-                            t["onlyIf"] = dict(oi)
-                        tasks.append(t)
                 else:
-                    t = {
-                        "type": "complete",
-                        "questId": q.id,
-                        "label": q.objectives[0].label if len(q.objectives) == 1 else f"Complete [{q.name}]",
-                    }
-                    if len(q.objectives) == 1:
-                        albl = q.objectives[0].arrow_label
-                        if albl and albl != t["label"]:
-                            t["arrowLabel"] = albl
-                    elif len(q.objectives) > 1:
-                        obj_labels = [o.label for o in q.objectives if o.label]
-                        if obj_labels:
-                            t["objectives"] = obj_labels
-                        obj_arrow_labels = [o.arrow_label or o.label for o in q.objectives]
-                        if obj_arrow_labels and obj_arrow_labels != obj_labels:
-                            t["objectiveArrowLabels"] = obj_arrow_labels
-                        comb_arrow = combine_effort_labels(obj_arrow_labels)
-                        if comb_arrow and comb_arrow != t["label"]:
-                            t["arrowLabel"] = comb_arrow
-                        obj_wps: list[dict[str, Any]] = []
-                        for o in q.objectives:
-                            if o.centroid:
-                                owp: dict[str, Any] = {"mapId": map_id, "x": o.centroid[0], "y": o.centroid[1]}
-                                if o.spots:
-                                    owp["spots"] = [[s[0], s[1]] for s in o.spots]
-                                obj_wps.append(owp)
-                        if len(obj_wps) == len(q.objectives):
-                            t["objectiveWaypoints"] = obj_wps
-                    if q.camp_centroid:
-                        twp = {"mapId": map_id, "x": q.camp_centroid[0], "y": q.camp_centroid[1]}
-                        if q.camp_spots:
-                            twp["spots"] = [[s[0], s[1]] for s in q.camp_spots]
-                        t["waypoint"] = twp
-                    if q.target_npcs:
-                        t["npcIds"] = sorted(q.target_npcs)[:6]
-                    oi = make_only_if_fn(q, faction, skip_grey=skip_grey)
-                    if q.id in opt_chain_qids:
-                        oi = add_quests_active(oi, q.id)
-                    if oi:
-                        t["onlyIf"] = oi
-                    tasks.append(t)
+                    tasks.extend(
+                        _build_complete_tasks(
+                            q,
+                            obj_indices,
+                            map_id=map_id,
+                            faction=faction,
+                            skip_grey=skip_grey,
+                            opt_chain_qids=opt_chain_qids,
+                            make_only_if_fn=make_only_if_fn,
+                        )
+                    )
 
             if len(comp) > 1:
                 merged_step_count += 1

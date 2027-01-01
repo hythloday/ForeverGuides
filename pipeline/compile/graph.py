@@ -15,11 +15,16 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
-from hubs import HubOverride, get_hub_overrides
+from hubs import HubOverride, get_hub_overrides, hub_matches_point
 
 EventKind = Literal[
-    "accept", "item_accept", "camp", "vendor", "turnin", "helper_item", "helper_turnin"
+    "accept", "item_accept", "camp", "talk", "vendor", "turnin", "helper_item", "helper_turnin"
 ]
+
+# Max normalized distance multiplier for shared-NPC/object camp overlap.
+# Allows modest centroid offset between quests sharing a mob camp (e.g. 0.055 * 2 = 0.11)
+# while rejecting cross-zone / outlier-boss drop-table overlaps (e.g. Vagash 1,000+ yds away).
+SHARED_ENTITY_OVERLAP_MULT = 2.0
 
 # Classic WoW base run speed is 7.0 yds/sec.
 RUN_SPEED_YDS_PER_SEC = 7.0
@@ -270,6 +275,60 @@ def yard_distance(
 
 def _norm_dist(a: tuple[float, float], b: tuple[float, float]) -> float:
     return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def is_pure_talk_camp(objs: list[Any]) -> bool:
+    """True when every objective in a camp group is a pure friendly-NPC talk objective."""
+    return bool(objs) and all(
+        getattr(o, "is_pure_talk", False) and not getattr(o, "target_objects", None)
+        for o in objs
+    )
+
+
+def _match_existing_hub(
+    pos: tuple[float, float],
+    npc_ids: frozenset[int],
+    map_id: int,
+    hub_centers: list[tuple[float, float]],
+    hub_ov_list: list[HubOverride | None],
+    hub_ids_on_map: list[int],
+    npc_to_hubs_on_map: dict[int, set[int]],
+    hub_merge_dist: float,
+    hub_overrides: dict[int, tuple[HubOverride, ...]] | None,
+) -> int | None:
+    """Snap a pure-talk event to an existing hub on `map_id` if it belongs to one, else None.
+
+    Only matches hubs already formed by accept/turnin/vendor events so talk objectives
+    never invent fake hubs in the wild or bridge two distinct hubs together.
+    """
+    # 1. Exact NPC match against a hub NPC on this map (bounded spatially for multi-spawn NPCs)
+    npc_hub_cands: set[int] = set()
+    for nid in npc_ids:
+        npc_hub_cands.update(npc_to_hubs_on_map.get(nid, ()))
+    if npc_hub_cands:
+        best_npc_hid = min(npc_hub_cands, key=lambda hid: _norm_dist(pos, hub_centers[hid]))
+        if _norm_dist(pos, hub_centers[best_npc_hid]) <= max(hub_merge_dist * 2.5, 0.08):
+            return best_npc_hid
+
+    # 2. Spatial / HubOverride match against existing hubs on this map
+    best_hid: int | None = None
+    best_d = float("inf")
+    first_nid = min(npc_ids) if npc_ids else None
+    for hid in hub_ids_on_map:
+        if hub_matches_point(
+            map_id,
+            hub_centers[hid],
+            pos,
+            hub_merge_dist,
+            hub_override=hub_ov_list[hid],
+            pt_npc_id=first_nid,
+            overrides=hub_overrides,
+        ):
+            d = _norm_dist(pos, hub_centers[hid])
+            if d < best_d:
+                best_d = d
+                best_hid = hid
+    return best_hid
 
 
 def is_multi_point_object_camp(objs: list[Any], min_spread: float = 0.015) -> bool:
@@ -572,6 +631,7 @@ def build_quest_graph(
                     "vendor_item": None,
                     "obj_indices": None,
                     "multi_point_object": is_multi_point_object_camp(grp_objs),
+                    "is_pure_talk": is_pure_talk_camp(grp_objs),
                 })
             else:
                 total_objs = max(1, len(q.objectives))
@@ -604,6 +664,7 @@ def build_quest_graph(
                         "vendor_item": None,
                         "obj_indices": obj_indices,
                         "multi_point_object": is_multi_point_object_camp(grp),
+                        "is_pure_talk": is_pure_talk_camp(grp),
                     })
 
         # 3. Vendor purchase events (if any)
@@ -714,8 +775,35 @@ def build_quest_graph(
     )
     hub_names = [ov.name if ov is not None else None for ov in hub_ov_list]
     event_to_hub: dict[int, int] = {}
+    npc_to_hubs: dict[int, set[int]] = defaultdict(set)
     for pt_i, ev_i in enumerate(hub_point_indices):
-        event_to_hub[ev_i] = pt_to_hub[pt_i]
+        hid = pt_to_hub[pt_i]
+        event_to_hub[ev_i] = hid
+        nid = hub_point_npcs[pt_i]
+        if nid is not None:
+            npc_to_hubs[nid].add(hid)
+
+    # Convert pure-talk objectives that already sit at an existing hub into lightweight hub `talk` events
+    # so they batch into hub steps instead of masquerading as 45s combat camps.
+    all_hub_ids = list(range(len(hub_centers)))
+    for idx, ev in enumerate(raw_events):
+        if ev["kind"] == "camp" and ev.get("is_pure_talk"):
+            matched_hid = _match_existing_hub(
+                ev["pos"],
+                ev["camp_npcs"],
+                map_id,
+                hub_centers,
+                hub_ov_list,
+                all_hub_ids,
+                npc_to_hubs,
+                hub_merge_dist,
+                hub_overrides,
+            )
+            if matched_hid is not None:
+                ev["kind"] = "talk"
+                ev["is_hub"] = True
+                ev["work_time"] = WORK_TIME_NPC
+                event_to_hub[idx] = matched_hid
 
     nodes: list[EventNode] = []
     node_lookup: dict[tuple[int, str], int] = {}
@@ -759,9 +847,9 @@ def build_quest_graph(
             helper_item_nodes[(ev["quest_id"], hq.id)].append(idx)
         elif ev["kind"] == "helper_turnin" and hq is not None:
             helper_turnin_nodes[(ev["quest_id"], hq.id)] = idx
-        elif ev["kind"] == "camp":
+        elif ev["kind"] in ("camp", "talk"):
             camp_nodes_by_quest[ev["quest_id"]].append(idx)
-            node_lookup.setdefault((ev["quest_id"], "camp"), idx)
+            node_lookup.setdefault((ev["quest_id"], ev["kind"]), idx)
         else:
             node_lookup[(ev["quest_id"], ev["kind"])] = idx
 
@@ -914,6 +1002,7 @@ def build_quest_graph(
 
     # Precompute camp overlap adjacency
     overlap_mut: list[set[int]] = [set() for _ in range(n)]
+    shared_entity_max_dist = camp_merge_dist * SHARED_ENTITY_OVERLAP_MULT
     camp_idxs = [
         i for i, nd in enumerate(nodes)
         if nd.hub_id is None and nd.kind in ("camp", "item_accept", "helper_item", "helper_turnin")
@@ -925,19 +1014,20 @@ def build_quest_graph(
             j = camp_idxs[b_pos]
             nj = nodes[j]
             overlaps = False
+            d_ij = _norm_dist(ni.pos, nj.pos)
             if ni.kind == "helper_turnin" or nj.kind == "helper_turnin":
                 # Non-hub helper triggers only merge with their own parent quest's nearby camp
                 other = nj if ni.kind == "helper_turnin" else ni
-                if other.kind == "camp" and ni.quest_id == nj.quest_id and _norm_dist(ni.pos, nj.pos) <= 0.025:
+                if other.kind == "camp" and ni.quest_id == nj.quest_id and d_ij <= 0.025:
                     overlaps = True
-            elif ni.camp_npcs & nj.camp_npcs:
+            elif (ni.camp_npcs & nj.camp_npcs) and d_ij <= shared_entity_max_dist:
                 overlaps = True
-            elif ni.camp_objs & nj.camp_objs:
+            elif (ni.camp_objs & nj.camp_objs) and d_ij <= shared_entity_max_dist:
                 overlaps = True
             elif (
                 not ni.multi_point_object
                 and not nj.multi_point_object
-                and _norm_dist(ni.pos, nj.pos) <= camp_merge_dist
+                and d_ij <= camp_merge_dist
             ):
                 overlaps = True
             if overlaps:
@@ -1143,6 +1233,7 @@ def build_multi_zone_graph(
                         "vendor_item": None,
                         "obj_indices": None,
                         "multi_point_object": is_multi_point_object_camp(grp_objs),
+                        "is_pure_talk": is_pure_talk_camp(grp_objs),
                     })
                 else:
                     total_objs = max(1, len(q.objectives))
@@ -1180,6 +1271,7 @@ def build_multi_zone_graph(
                             "vendor_item": None,
                             "obj_indices": obj_indices,
                             "multi_point_object": is_multi_point_object_camp(grp),
+                            "is_pure_talk": is_pure_talk_camp(grp),
                         })
 
             for vi in q.vendor_items:
@@ -1295,6 +1387,8 @@ def build_multi_zone_graph(
     hub_centers: list[tuple[float, float]] = []
     hub_ov_list: list[HubOverride | None] = []
     event_to_hub: dict[int, int] = {}
+    hub_ids_by_map: dict[int, list[int]] = defaultdict(list)
+    npc_to_hubs_by_map: dict[int, dict[int, set[int]]] = defaultdict(lambda: defaultdict(set))
     for mid in map_ids:
         pts_info = hub_points_by_map.get(mid, [])
         if not pts_info:
@@ -1311,9 +1405,35 @@ def build_multi_zone_graph(
         offset = len(hub_centers)
         hub_centers.extend(z_centers)
         hub_ov_list.extend(z_ovs)
+        hub_ids_by_map[mid].extend(range(offset, offset + len(z_centers)))
         for pt_i, ev_i in enumerate(ev_idxs):
-            event_to_hub[ev_i] = offset + z_pt_to_hub[pt_i]
+            hid = offset + z_pt_to_hub[pt_i]
+            event_to_hub[ev_i] = hid
+            nid = npcs[pt_i]
+            if nid is not None:
+                npc_to_hubs_by_map[mid][nid].add(hid)
     hub_names = [ov.name if ov is not None else None for ov in hub_ov_list]
+
+    # Convert pure-talk objectives that already sit at an existing hub into lightweight hub `talk` events
+    for idx, ev in enumerate(raw_events):
+        if ev["kind"] == "camp" and ev.get("is_pure_talk"):
+            mid = ev["map_id"]
+            matched_hid = _match_existing_hub(
+                ev["pos"],
+                ev["camp_npcs"],
+                mid,
+                hub_centers,
+                hub_ov_list,
+                hub_ids_by_map.get(mid, []),
+                npc_to_hubs_by_map.get(mid, {}),
+                hub_merge_dist,
+                hub_overrides,
+            )
+            if matched_hid is not None:
+                ev["kind"] = "talk"
+                ev["is_hub"] = True
+                ev["work_time"] = WORK_TIME_NPC
+                event_to_hub[idx] = matched_hid
 
     nodes: list[EventNode] = []
     node_lookup: dict[tuple[int, str], int] = {}
@@ -1357,9 +1477,9 @@ def build_multi_zone_graph(
             helper_item_nodes[(ev["quest_id"], hq.id)].append(idx)
         elif ev["kind"] == "helper_turnin" and hq is not None:
             helper_turnin_nodes[(ev["quest_id"], hq.id)] = idx
-        elif ev["kind"] == "camp":
+        elif ev["kind"] in ("camp", "talk"):
             camp_nodes_by_quest[ev["quest_id"]].append(idx)
-            node_lookup.setdefault((ev["quest_id"], "camp"), idx)
+            node_lookup.setdefault((ev["quest_id"], ev["kind"]), idx)
         else:
             node_lookup[(ev["quest_id"], ev["kind"])] = idx
 
@@ -1519,6 +1639,7 @@ def build_multi_zone_graph(
 
     # Precompute camp overlap adjacency (strictly intra-zone)
     overlap_mut: list[set[int]] = [set() for _ in range(n)]
+    shared_entity_max_dist = camp_merge_dist * SHARED_ENTITY_OVERLAP_MULT
     camp_idxs = [
         i for i, nd in enumerate(nodes)
         if nd.hub_id is None and nd.kind in ("camp", "item_accept", "helper_item", "helper_turnin")
@@ -1532,18 +1653,19 @@ def build_multi_zone_graph(
             if ni.map_id != nj.map_id:
                 continue
             overlaps = False
+            d_ij = _norm_dist(ni.pos, nj.pos)
             if ni.kind == "helper_turnin" or nj.kind == "helper_turnin":
                 other = nj if ni.kind == "helper_turnin" else ni
-                if other.kind == "camp" and ni.quest_id == nj.quest_id and _norm_dist(ni.pos, nj.pos) <= 0.025:
+                if other.kind == "camp" and ni.quest_id == nj.quest_id and d_ij <= 0.025:
                     overlaps = True
-            elif ni.camp_npcs & nj.camp_npcs:
+            elif (ni.camp_npcs & nj.camp_npcs) and d_ij <= shared_entity_max_dist:
                 overlaps = True
-            elif ni.camp_objs & nj.camp_objs:
+            elif (ni.camp_objs & nj.camp_objs) and d_ij <= shared_entity_max_dist:
                 overlaps = True
             elif (
                 not ni.multi_point_object
                 and not nj.multi_point_object
-                and _norm_dist(ni.pos, nj.pos) <= camp_merge_dist
+                and d_ij <= camp_merge_dist
             ):
                 overlaps = True
             if overlaps:

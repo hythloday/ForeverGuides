@@ -2466,6 +2466,242 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
         self.assertTrue(grave_t.get("repeatable"))
         db.conn.close()
 
+    def test_hub_talk_batches_into_hub_and_never_bridges_into_cave(self) -> None:
+        """Pure talk objectives at an existing hub become hub `talk` nodes and cannot bridge into nearby camps."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "hub_talk.sqlite")
+
+        # Hub at Kharanos (~0.47, 0.53)
+        db.add_npc(100, "Eric Brighthammer", [(WESTFALL_MAP_ID, 0.4670, 0.5394)], friendly="A", npc_flags=2)
+        db.add_npc(101, "Gremlock Pilsnor", [(WESTFALL_MAP_ID, 0.4767, 0.5231)], friendly="A", npc_flags=16)
+        db.add_npc(102, "Tognus Flintfire", [(WESTFALL_MAP_ID, 0.4534, 0.5194)], friendly="A", npc_flags=2)
+        db.add_npc(103, "Mountaineer Gretchen", [(WESTFALL_MAP_ID, 0.4410, 0.5707)], friendly="A", npc_flags=2)
+
+        # Cave objectives outside hub (~0.43, 0.496 and ~0.41, 0.480):
+        # Note dist(Gremlock 0.4767,0.5231 -> Cornelius 0.4303,0.4962) = 0.0536 <= 0.055!
+        db.add_npc(201, "Mountaineer Cornelius", [(WESTFALL_MAP_ID, 0.4303, 0.4962)], friendly="A", npc_flags=2)
+        db.add_object(301, "Flintfire's Shipment", [(WESTFALL_MAP_ID, 0.4110, 0.4801)])
+        db.conn.execute("INSERT INTO items (id, name) VALUES (401, 'Flintfire Shipment')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (401, 'object', 301)")
+
+        # Pure hub talk quest (Camping 101: Cooking style)
+        db.add_quest(
+            9001, "Camping 101: Cooking", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=270,
+            starters=[("npc", 100)], finishers=[("npc", 101)],
+            objectives=[("creature", 101, None)],
+            objectives_text_json='["Speak with Gremlock Pilsnor in Kharanos to learn to become a cook."]',
+        )
+        # Cave find-friendly-NPC quest (Mountaineer Cornelius in Grizzled Den)
+        db.add_quest(
+            9002, "Secure the Mountain", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=6, xp=350,
+            starters=[("npc", 103)], finishers=[("npc", 103)],
+            objectives=[("creature", 201, None)],
+            objectives_text_json='["Find Mountaineer Cornelius in the Grizzled Den for Mountaineer Gretchen."]',
+        )
+        # Cave object-loot quest
+        db.add_quest(
+            9003, "Flintfire's Shipment", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=6, xp=630,
+            starters=[("npc", 102)], finishers=[("npc", 102)],
+            objectives=[("item", 401, None)],
+            objectives_text_json='["Collect 8 Flintfire Shipments from the Grizzled Den."]',
+        )
+        db.conn.commit()
+
+        from graph import WORK_TIME_NPC, build_quest_graph
+
+        quests = compiler.load_zone_quests(db.conn, WESTFALL_MAP_ID, "Alliance", None, 1, 10)
+        g = build_quest_graph(quests, WESTFALL_MAP_ID)
+
+        # 9001 talk objective snaps onto the Kharanos hub as kind="talk" with 2.0s work and NO camp overlap
+        self.assertIn((9001, "talk"), g.node_lookup)
+        self.assertNotIn((9001, "camp"), g.node_lookup)
+        talk_nd = g.nodes[g.node_lookup[(9001, "talk")]]
+        fin_nd = g.nodes[g.node_lookup[(9001, "turnin")]]
+        self.assertEqual(talk_nd.hub_id, fin_nd.hub_id)
+        self.assertEqual(talk_nd.work_time, WORK_TIME_NPC)
+        self.assertEqual(g.camp_overlap[talk_nd.idx], frozenset())
+
+        # 9002 (Cornelius inside cave) stays a camp node and overlaps 9003 (Shipment inside cave)
+        self.assertIn((9002, "camp"), g.node_lookup)
+        c9002 = g.node_lookup[(9002, "camp")]
+        c9003 = g.node_lookup[(9003, "camp")]
+        self.assertIsNone(g.nodes[c9002].hub_id)
+        self.assertIn(c9003, g.camp_overlap[c9002])
+
+        # Lowered guide validates cleanly and batches Talk to Gremlock Pilsnor into the hub step
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=1,
+            max_level=10,
+            guide_id="hub_talk_test",
+            title="Hub Talk Test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        talk_steps = [
+            s for s in guide["steps"]
+            if any(t["type"] == "complete" and t.get("questId") == 9001 for t in s["tasks"])
+        ]
+        self.assertEqual(len(talk_steps), 1)
+        self.assertTrue(
+            talk_steps[0]["title"].startswith("Hub:"),
+            f"Expected 9001 talk task inside Hub step, got {talk_steps[0]['title']!r}",
+        )
+        self.assertFalse(
+            any(t.get("questId") in (9002, 9003) and t["type"] == "complete" for t in talk_steps[0]["tasks"]),
+            "Kharanos talk step must never merge with Grizzled Den cave objectives",
+        )
+        db.conn.close()
+
+    def test_town_fights_remain_combat_camps_not_hub_talk(self) -> None:
+        """Town fights against friendly-flagged NPCs (Menethil, Stormwind, Deathknell) must stay combat camps."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "town_fights.sqlite")
+
+        # Menethil Harbor style: Mikhail + Tapoke "Slim" Jahn
+        db.add_npc(4963, "Mikhail", [(WESTFALL_MAP_ID, 0.2000, 0.5000)], friendly="A", npc_flags=2)
+        db.add_npc(4962, 'Tapoke "Slim" Jahn', [(WESTFALL_MAP_ID, 0.2050, 0.5020)], friendly="A", npc_flags=2)
+        # Stormwind style: Bartleby (starter == finisher == target!) + Dashel Stonefist + Lord Gregor Lescovar
+        db.add_npc(6090, "Bartleby", [(WESTFALL_MAP_ID, 0.5000, 0.5000)], friendly="A", npc_flags=2)
+        db.add_npc(4961, "Dashel Stonefist", [(WESTFALL_MAP_ID, 0.5050, 0.5020)], friendly="A", npc_flags=2)
+        db.add_npc(7766, "Tyrion", [(WESTFALL_MAP_ID, 0.5100, 0.5000)], friendly="A", npc_flags=2)
+        db.add_npc(1754, "Lord Gregor Lescovar", [(WESTFALL_MAP_ID, 0.5120, 0.5040)], friendly="A", npc_flags=0)
+
+        db.add_quest(
+            1249, "The Missing Diplomat", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=10, xp=900,
+            starters=[("npc", 4963)], finishers=[("npc", 4963)],
+            objectives=[("creature", 4962, None)],
+            objectives_text_json='["Subdue Tapoke Jahn before he escapes, and then return to Mikhail in Menethil."]',
+        )
+        db.add_quest(
+            1640, "Beat Bartleby", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=10, xp=900,
+            starters=[("npc", 6090)], finishers=[("npc", 6090)],
+            objectives=[("creature", 6090, None)],
+            objectives_text_json='["Beat Bartleby, then talk to him."]',
+        )
+        db.add_quest(
+            1447, "The Missing Diplomat", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=10, xp=900,
+            starters=[("npc", 4961)], finishers=[("npc", 4961)],
+            objectives=[("creature", 4961, None)],
+            objectives_text_json='["Defeat Dashel Stonefist in Stormwind."]',
+        )
+        db.add_quest(
+            434, "The Attack!", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=10, xp=900,
+            starters=[("npc", 7766)], finishers=[("npc", 7766)],
+            objectives=[("creature", 1754, None)],
+            objectives_text_json='["Afterwards, kill them both before returning to Elling Trias in Stormwind."]',
+        )
+        db.conn.commit()
+
+        from graph import WORK_TIME_CAMP_BASE, build_quest_graph
+
+        quests = compiler.load_zone_quests(db.conn, WESTFALL_MAP_ID, "Alliance", None, 1, 12)
+        g = build_quest_graph(quests, WESTFALL_MAP_ID)
+
+        for qid in (1249, 1640, 1447, 434):
+            self.assertIn((qid, "camp"), g.node_lookup, f"Town-fight quest {qid} must stay a combat camp")
+            self.assertNotIn((qid, "talk"), g.node_lookup, f"Town-fight quest {qid} must NOT become hub talk")
+            nd = g.nodes[g.node_lookup[(qid, "camp")]]
+            self.assertIsNone(nd.hub_id)
+            self.assertGreaterEqual(nd.work_time, WORK_TIME_CAMP_BASE)
+            self.assertFalse(quests[qid].objectives[0].is_pure_talk)
+            self.assertTrue(
+                quests[qid].objectives[0].label.startswith("Kill "),
+                f"Expected combat label for town-fight quest {qid}, got {quests[qid].objectives[0].label!r}",
+            )
+        db.conn.close()
+
+    def test_complete_linkage_prevents_camp_chaining_and_bounds_shared_npc_overlap(self) -> None:
+        """Complete-linkage stops A-B-C daisy chains, and shared-NPC overlap is distance-bounded."""
+        from graph import SHARED_ENTITY_OVERLAP_MULT, build_quest_graph
+        from solver import evaluate_tour, partition_logical_stops
+
+        def make_q(qid: int, pos: tuple[float, float], npcs: set[int]) -> compiler.QuestInfo:
+            obj = compiler.ObjectiveInfo(
+                quest_id=qid, obj_order=1, obj_type="creature", entity_id=next(iter(npcs)),
+                label=f"Kill Mob {qid}", map_id=WESTFALL_MAP_ID,
+                target_npcs=set(npcs), centroid=pos, spawns=[pos],
+            )
+            return compiler.QuestInfo(
+                id=qid, name=f"Quest {qid}", required_level=1, quest_level=5,
+                required_races=0, required_classes=0, faction="Alliance", xp=500,
+                starter_type="npc", starter_id=1, starter_name="Hub NPC",
+                starter_pos=(0.10, 0.50), starter_map_id=WESTFALL_MAP_ID,
+                finisher_type="npc", finisher_id=1, finisher_name="Hub NPC",
+                finisher_pos=(0.10, 0.50), finisher_map_id=WESTFALL_MAP_ID,
+                objectives=[obj], target_npcs=set(npcs),
+                camp_spawns=[pos], camp_centroid=pos,
+            )
+
+        # Chain A(0.30) - B(0.35) - C(0.40): A~B (0.05) and B~C (0.05), but A!~C (0.10 > 0.055)
+        # Plus D(0.32) which overlaps both A and B (forms clique with A & B? dist(D,A)=0.02, dist(D,B)=0.03)
+        # Plus FarBoss(0.65) sharing NPC 999 with A at distance 0.35 >> 0.055 * SHARED_ENTITY_OVERLAP_MULT
+        # Plus NearShared(0.39) sharing NPC 888 with A at distance 0.09 <= 0.055 * SHARED_ENTITY_OVERLAP_MULT
+        quests = {
+            1: make_q(1, (0.30, 0.50), {10, 888, 999}),
+            2: make_q(2, (0.35, 0.50), {20}),
+            3: make_q(3, (0.40, 0.50), {30}),
+            4: make_q(4, (0.65, 0.50), {999}),
+            5: make_q(5, (0.39, 0.50), {888}),
+        }
+        g = build_quest_graph(quests, WESTFALL_MAP_ID, camp_merge_dist=0.055)
+        c1 = g.node_lookup[(1, "camp")]
+        c2 = g.node_lookup[(2, "camp")]
+        c3 = g.node_lookup[(3, "camp")]
+        c4 = g.node_lookup[(4, "camp")]
+        c5 = g.node_lookup[(5, "camp")]
+
+        # Shared-NPC distance bound: 1 & 4 (dist=0.35) must NOT overlap; 1 & 5 (dist=0.09 <= 0.11) MUST overlap
+        self.assertGreater(0.35, 0.055 * SHARED_ENTITY_OVERLAP_MULT)
+        self.assertNotIn(c4, g.camp_overlap[c1])
+        self.assertIn(c5, g.camp_overlap[c1])
+
+        # Complete-linkage: [c1, c2, c3] must split into [c1, c2] + [c3] instead of daisy-chaining
+        tour = (
+            [g.node_lookup[(q, "accept")] for q in (1, 2, 3, 4, 5)]
+            + [c1, c2, c3, c4, c5]
+            + [g.node_lookup[(q, "turnin")] for q in (1, 2, 3, 4, 5)]
+        )
+        stops = partition_logical_stops(g, tour)
+        camp_stops = [
+            [tour[i] for i in range(a, b + 1)]
+            for a, b in stops
+            if g.nodes[tour[a]].hub_id is None
+        ]
+        self.assertEqual(camp_stops[0], [c1, c2], "A and B overlap directly and merge")
+        self.assertEqual(camp_stops[1], [c3], "C does not overlap A, so complete-linkage must not chain A-B-C")
+
+        # Complete-linkage clique: [c1, c2, c5] where all 3 pairs overlap (1~2, 2~5, 1~5 via shared NPC) merges as 1 stop
+        tour_clique = (
+            [g.node_lookup[(q, "accept")] for q in (1, 2, 3, 4, 5)]
+            + [c1, c2, c5, c3, c4]
+            + [g.node_lookup[(q, "turnin")] for q in (1, 2, 3, 4, 5)]
+        )
+        stops_clique = partition_logical_stops(g, tour_clique)
+        camp_stops_clique = [
+            [tour_clique[i] for i in range(a, b + 1)]
+            for a, b in stops_clique
+            if g.nodes[tour_clique[a]].hub_id is None
+        ]
+        self.assertEqual(camp_stops_clique[0], [c1, c2, c5], "Complete 3-clique must merge into a single camp stop")
+        m_chain = evaluate_tour(g, tour, start_level=5)
+        m_clique = evaluate_tour(g, tour_clique, start_level=5)
+        self.assertLess(m_clique.work_sec, m_chain.work_sec)
+
 
 if __name__ == "__main__":
     unittest.main()

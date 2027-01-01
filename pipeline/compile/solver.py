@@ -173,8 +173,8 @@ def evaluate_tour(
                 sim_clock += step_travel * TIMED_TRAVEL_CLOCK_MULT + step_work * TIMED_NPC_CLOCK_MULT
         else:
             cur_hub = None
-            # Check if this camp/item_accept overlaps the current consecutive camp group
-            if cur_camp_group and any(u in overlaps[m] for m in cur_camp_group):
+            # Check if this camp/item_accept overlaps every member of the current camp group (complete-linkage)
+            if cur_camp_group and all(u in overlaps[m] for m in cur_camp_group):
                 cur_camp_group.append(u)
                 # Overlapping camp: zero extra travel, discounted combat time
                 step_work = nd.work_time * CAMP_OVERLAP_WORK_MULT
@@ -343,10 +343,10 @@ def _fast_cost(
             cur_hub = None
             if cur_camp_group:
                 ov_u = overlaps[u]
-                merged = False
+                merged = True
                 for m in cur_camp_group:
-                    if m in ov_u:
-                        merged = True
+                    if m not in ov_u:
+                        merged = False
                         break
                 if merged:
                     cur_camp_group.append(u)
@@ -459,7 +459,7 @@ def partition_logical_stops(graph: QuestGraph, tour: list[int]) -> list[tuple[in
             j = i + 1
             while j < n and nodes[tour[j]].hub_id is None:
                 cand = tour[j]
-                if any(cand in overlaps[m] for m in group):
+                if all(cand in overlaps[m] for m in group):
                     group.append(cand)
                     j += 1
                 else:
@@ -638,7 +638,7 @@ def construct_initial_tour(
             else:
                 if nd.hub_id is not None and nd.hub_id == cur_hub:
                     t_cost = -50.0  # Strongly sweep current hub
-                elif nd.hub_id is None and cur_camp_group and any(u in overlaps[m] for m in cur_camp_group):
+                elif nd.hub_id is None and cur_camp_group and all(u in overlaps[m] for m in cur_camp_group):
                     t_cost = -30.0  # Strongly merge overlapping camp
                 else:
                     t_cost = travel_mat[prev_idx][u]
@@ -674,7 +674,7 @@ def construct_initial_tour(
                     u_slot = timed_slot[u]
                     if active_timed_slots:
                         if u_slot in active_timed_slots and nd.kind in (
-                            "camp", "vendor", "turnin", "helper_item", "helper_turnin"
+                            "camp", "talk", "vendor", "turnin", "helper_item", "helper_turnin"
                         ):
                             timed_bias -= 180.0
                         elif nd.hub_id != cur_hub:
@@ -684,7 +684,7 @@ def construct_initial_tour(
                         timed_bias += 20.0
 
                 # Slight preference for turnins over accepts when tied
-                kind_bias = -2.0 if nd.kind == "turnin" else (0.0 if nd.kind in ("vendor", "helper_turnin") else 1.0)
+                kind_bias = -2.0 if nd.kind == "turnin" else (0.0 if nd.kind in ("talk", "vendor", "helper_turnin") else 1.0)
                 score = t_cost + lvl_pen + timed_bias + kind_bias + u * 1e-6
 
             if score < best_score:
@@ -711,7 +711,7 @@ def construct_initial_tour(
             cur_camp_group = []
         else:
             cur_hub = None
-            if cur_camp_group and any(best_u in overlaps[m] for m in cur_camp_group):
+            if cur_camp_group and all(best_u in overlaps[m] for m in cur_camp_group):
                 cur_camp_group.append(best_u)
             else:
                 cur_camp_group = [best_u]

@@ -124,6 +124,7 @@ class ObjectiveInfo:
     spawns: list[tuple[float, float]] = field(default_factory=list)
     centroid: tuple[float, float] | None = None
     spots: list[tuple[float, float]] = field(default_factory=list)
+    is_pure_talk: bool = False
 
 
 @dataclass
@@ -288,7 +289,45 @@ def class_matches(mask: int | None, player_class: str | None) -> bool:
     return any(mask & bit for bit in class_bits)
 
 
-_KILL_VERB_RE = re.compile(r"\b(?:kill|slay|defeat|destroy)\b", re.IGNORECASE)
+_KILL_VERB_RE = re.compile(
+    r"\b(?:kill|slay|defeat|destroy|subdue|beat|duel|fight|spar|defend|ambush)\b",
+    re.IGNORECASE,
+)
+_TALK_ALLOW_RE = re.compile(
+    r"\b(?:speak|talk|listen|hear|report|meet|learn|answer|wait|watch|claim)\b",
+    re.IGNORECASE,
+)
+_NON_TALK_ACTION_RE = re.compile(
+    r"\b(?:kill|slay|defeat|destroy|subdue|beat|duel|fight|spar|defend|ambush|"
+    r"confront|face|punish|free|rescue|escape|save|accompany|lead|escort|"
+    r"heal|resurrect|capture|convince|scare|wake|tame|recruit|inspect|place|"
+    r"eavesdrop|fulfill)\b|\bgo\s+with\b",
+    re.IGNORECASE,
+)
+
+
+def is_pure_talk_objective(
+    obj_type: str,
+    friendly_npc: bool,
+    target_npcs: set[int],
+    obj_text_json: str | None,
+) -> bool:
+    """True when an objective is strictly a non-combat conversation with a friendly NPC.
+
+    Deliberately conservative: requires explicit conversation wording and rejects any
+    combat, brawl, escort, rescue, or spell-cast action verbs so town fights (e.g.
+    Tapoke "Slim" Jahn in Menethil Harbor, Dashel Stonefist / Bartleby / The Attack!
+    in Stormwind, Calvin Montague in Deathknell) remain full combat camps.
+    """
+    if obj_type not in ("creature", "killcredit") or not friendly_npc:
+        return False
+    if not target_npcs or len(target_npcs) > 3:
+        return False
+    if not obj_text_json:
+        return False
+    if _NON_TALK_ACTION_RE.search(obj_text_json):
+        return False
+    return bool(_TALK_ALLOW_RE.search(obj_text_json))
 
 
 def is_friendly_vendor(friendly: str | None, faction: str) -> bool:
@@ -717,6 +756,7 @@ def load_zone_quests(
                 spawns=pts,
                 centroid=centroid,
                 spots=spots,
+                is_pure_talk=is_pure_talk_objective(otype, friendly_npc, tnpcs, obj_text_json),
             )
             qi.objectives.append(oi)
             qi.target_npcs.update(tnpcs)
@@ -1591,6 +1631,7 @@ def load_cross_map_quests(
                 spawns=pts,
                 centroid=centroid,
                 spots=spots,
+                is_pure_talk=is_pure_talk_objective(otype, friendly_npc, tnpcs, obj_text_json),
             )
             qi.objectives.append(oi)
             qi.target_npcs.update(tnpcs)
