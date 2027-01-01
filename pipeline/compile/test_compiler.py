@@ -178,12 +178,13 @@ class FixtureDB:
         npc_id: int,
         name: str,
         spawns: list[tuple[int, float, float]],
-        friendly: str = "A",
+        friendly: str | None = "A",
         area_id: int = 40,
+        npc_flags: int = 0,
     ) -> None:
         self.conn.execute(
-            "INSERT INTO npcs (id, name, friendly_to_faction, npc_flags) VALUES (?, ?, ?, 0)",
-            (npc_id, name, friendly),
+            "INSERT INTO npcs (id, name, friendly_to_faction, npc_flags) VALUES (?, ?, ?, ?)",
+            (npc_id, name, friendly, npc_flags),
         )
         for map_id, x, y in spawns:
             self.conn.execute(
@@ -210,18 +211,20 @@ class FixtureDB:
         required_classes: int = 0,
         required_skill_id: int | None = None,
         required_skill_value: int | None = None,
+        objectives_text_json: str | None = None,
     ) -> None:
         self.conn.execute(
             """
             INSERT INTO quests (
                 id, name, required_level, quest_level, required_races, required_classes,
                 faction, zone_or_sort, ui_map_id, special_flags, breadcrumb_for_quest_id, xp,
-                required_skill_id, required_skill_value
-            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                required_skill_id, required_skill_value, objectives_text_json
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
             """,
             (
                 quest_id, name, required_level, quest_level, required_classes, faction, zone_or_sort,
                 ui_map_id, breadcrumb_for, xp, required_skill_id, required_skill_value,
+                objectives_text_json,
             ),
         )
         for stype, eid in starters:
@@ -1576,6 +1579,140 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
                 complete_qids, {3361},
                 f"{solver_name}: q=3361 must not merge with q=182 kill camp, got {complete_qids}",
             )
+        db.conn.close()
+
+    def test_vendor_in_item_drops_resolves_as_vendor_purchase_not_kill(self) -> None:
+        """Friendly vendor listed in both item_drops and item_vendors must emit a vendor buy, not 'Kill <Vendor>'."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "vendor_overlap.sqlite")
+        # Kharanos-style hub: quest giver + friendly innkeeper vendor + hostile boars
+        db.add_npc(1267, "Ragnar Thunderbrew", [(WESTFALL_MAP_ID, 0.4683, 0.5236)], friendly="A", npc_flags=3)
+        db.add_npc(1247, "Innkeeper Belm", [(WESTFALL_MAP_ID, 0.4738, 0.5252)], friendly="A", npc_flags=135)
+        db.add_npc(1125, "Crag Boar", [(WESTFALL_MAP_ID, 0.4545, 0.6200)], friendly=None, npc_flags=0)
+
+        db.conn.execute("INSERT INTO items (id, name) VALUES (2886, 'Crag Boar Rib')")
+        db.conn.execute("INSERT INTO items (id, name) VALUES (2894, 'Rhapsody Malt')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (2886, 'npc', 1125)")
+        # QuestieDB overlap: Rhapsody Malt has Innkeeper Belm in BOTH item_drops and item_vendors
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (2894, 'npc', 1247)")
+        db.conn.execute("INSERT INTO item_vendors (item_id, npc_id) VALUES (2894, 1247)")
+
+        db.add_quest(
+            384, "Beer Basted Boar Ribs",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=5, quest_level=7, xp=630,
+            starters=[("npc", 1267)], finishers=[("npc", 1267)],
+            objectives=[("item", 2886, None), ("item", 2894, None)],
+            objectives_text_json='["Ragnar Thunderbrew wants 6 Crag Boar Ribs and a mug of Rhapsody Malt."]',
+        )
+        db.conn.commit()
+
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=1,
+            max_level=10,
+            guide_id="vendor_overlap_test",
+            title="Vendor Overlap Test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        all_tasks = [t for s in guide["steps"] for t in s["tasks"]]
+        self.assertFalse(
+            any("Kill Innkeeper Belm" in str(t.get("arrowLabel", "")) for t in all_tasks),
+            f"Must never emit 'Kill Innkeeper Belm', got tasks: {all_tasks}",
+        )
+        buy_tasks = [t for t in all_tasks if t["type"] == "item" and t.get("itemId") == 2894]
+        self.assertEqual(len(buy_tasks), 1, f"Expected 1 vendor item buy task for Rhapsody Malt, got {buy_tasks}")
+        self.assertEqual(buy_tasks[0]["vendorNpcId"], 1247)
+        self.assertEqual(buy_tasks[0]["vendorName"], "Innkeeper Belm")
+        # Boar rib objective still compiles as a kill task
+        rib_tasks = [t for t in all_tasks if t["type"] == "complete" and t.get("questId") == 384]
+        self.assertEqual(len(rib_tasks), 1)
+        self.assertEqual(rib_tasks[0].get("arrowLabel"), "Kill Crag Boar")
+        db.conn.close()
+
+    def test_friendly_npc_objectives_use_talk_to_not_kill(self) -> None:
+        """Friendly NPC creature/item objectives emit 'Talk to ...' while neutral mobs & explicit kills stay 'Kill ...'."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "friendly_objs.sqlite")
+        db.add_npc(10, "Quest Giver", [(WESTFALL_MAP_ID, 0.50, 0.50)], friendly="A", npc_flags=3)
+        # Friendly own-faction NPC + neutral innkeeper (npc_flags > 0)
+        db.add_npc(101, "Rathiril Sunlance", [(WESTFALL_MAP_ID, 0.52, 0.50)], friendly="A", npc_flags=0)
+        db.add_npc(102, "Coriella Calmbreeze", [(WESTFALL_MAP_ID, 0.53, 0.50)], friendly="AH", npc_flags=132)
+        # Friendly NPC giving a report item
+        db.add_npc(103, "Watchman Dillinger", [(WESTFALL_MAP_ID, 0.54, 0.50)], friendly="A", npc_flags=3)
+        # Neutral attackable mob (friendly='AH', npc_flags=0) -> must stay "Kill Princess"
+        db.add_npc(330, "Princess", [(WESTFALL_MAP_ID, 0.65, 0.65)], friendly="AH", npc_flags=0)
+        # Scripted turn-hostile NPC (friendly='A', npc_flags=0, explicit 'kill' in text) -> must stay "Kill ..."
+        db.add_npc(1754, "Lord Gregor Lescovar", [(WESTFALL_MAP_ID, 0.70, 0.70)], friendly="A", npc_flags=0)
+
+        db.conn.execute("INSERT INTO items (id, name) VALUES (5001, 'Dillinger Report')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (5001, 'npc', 103)")
+        db.conn.execute("INSERT INTO items (id, name) VALUES (1006, 'Brass Collar')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (1006, 'npc', 330)")
+
+        db.add_quest(
+            901, "Welcome to Village",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=300,
+            starters=[("npc", 10)], finishers=[("npc", 10)],
+            objectives=[("creature", 101, None), ("creature", 102, None)],
+            objectives_text_json='["Speak with Rathiril Sunlance and Coriella Calmbreeze."]',
+        )
+        db.add_quest(
+            902, "Patience",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=300,
+            starters=[("npc", 10)], finishers=[("npc", 10)],
+            objectives=[("item", 5001, None)],
+            objectives_text_json='["Obtain a report from Watchman Dillinger."]',
+        )
+        db.add_quest(
+            88, "Princess Must Die!",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=6, xp=400,
+            starters=[("npc", 10)], finishers=[("npc", 10)],
+            objectives=[("item", 1006, None)],
+            objectives_text_json='["Kill Princess and bring back her collar."]',
+        )
+        db.add_quest(
+            434, "The Attack!",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=6, xp=400,
+            starters=[("npc", 10)], finishers=[("npc", 10)],
+            objectives=[("creature", 1754, None)],
+            objectives_text_json='["Wait for their conversation, then kill Lord Gregor Lescovar."]',
+        )
+        db.conn.commit()
+
+        quests = compiler.load_zone_quests(db.conn, WESTFALL_MAP_ID, "Alliance", None, 1, 10)
+        self.assertEqual([o.arrow_label for o in quests[901].objectives], [
+            "Talk to Rathiril Sunlance",
+            "Talk to Coriella Calmbreeze",
+        ])
+        self.assertEqual(quests[902].objectives[0].arrow_label, "Talk to Watchman Dillinger")
+        self.assertEqual(quests[88].objectives[0].arrow_label, "Kill Princess")
+        self.assertEqual(quests[434].objectives[0].arrow_label, "Kill Lord Gregor Lescovar")
+        # Compound effort label preservation
+        self.assertEqual(
+            effort.combine_effort_labels(["Kill Boars & Bears", "Kill Boars"]),
+            "Kill Boars & Bears",
+        )
+        self.assertEqual(
+            effort.combine_effort_labels(["Talk to Rathiril Sunlance", "Talk to Coriella Calmbreeze"]),
+            "Talk to Rathiril Sunlance (+1)",
+        )
+        self.assertEqual(
+            effort.combine_effort_labels(["Talk to Gordo", "Talk to Dillinger"]),
+            "Talk to Gordo & Dillinger",
+        )
         db.conn.close()
 
 

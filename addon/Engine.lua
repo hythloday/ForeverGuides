@@ -522,16 +522,37 @@ local function killTargetMatchesFamily(specific, family)
 end
 
 local function combineArrowLabels(labels)
-  local uniq = {}
-  local seen = {}
+  local expanded = {}
   for i = 1, #labels do
     local lbl = normalizeEffortLabel(labels[i])
     if lbl ~= "" then
-      local key = lbl:lower()
-      if not seen[key] then
-        seen[key] = true
-        uniq[#uniq + 1] = lbl
+      if lbl:sub(1, 5) == "Kill " and lbl:find(" & ", 6, true) then
+        local rest = lbl:sub(6)
+        local pos = 1
+        while true do
+          local s, e = rest:find(" & ", pos, true)
+          local part = s and rest:sub(pos, s - 1) or rest:sub(pos)
+          part = part:match("^%s*(.-)%s*$")
+          if part ~= "" then
+            expanded[#expanded + 1] = "Kill " .. part
+          end
+          if not s then break end
+          pos = e + 1
+        end
+      else
+        expanded[#expanded + 1] = lbl
       end
+    end
+  end
+
+  local uniq = {}
+  local seen = {}
+  for i = 1, #expanded do
+    local lbl = expanded[i]
+    local key = lbl:lower()
+    if not seen[key] then
+      seen[key] = true
+      uniq[#uniq + 1] = lbl
     end
   end
 
@@ -572,6 +593,25 @@ local function combineArrowLabels(labels)
 
   if allKill then
     local joined = "Kill " .. uniq[1]:sub(6) .. " & " .. uniq[2]:sub(6)
+    if #uniq == 2 then
+      return (#joined <= 38) and joined or (uniq[1] .. " (+1)")
+    end
+    if #joined <= 32 then
+      return joined .. " (+" .. tostring(#uniq - 2) .. ")"
+    end
+    return uniq[1] .. " (+" .. tostring(#uniq - 1) .. ")"
+  end
+
+  local allTalk = true
+  for i = 1, #uniq do
+    if uniq[i]:sub(1, 8) ~= "Talk to " then
+      allTalk = false
+      break
+    end
+  end
+
+  if allTalk then
+    local joined = "Talk to " .. uniq[1]:sub(9) .. " & " .. uniq[2]:sub(9)
     if #uniq == 2 then
       return (#joined <= 38) and joined or (uniq[1] .. " (+1)")
     end
@@ -628,6 +668,16 @@ local function isSpecificLootTarget(task, wp, lbl)
   end
   return type(lbl) == "string"
     and (lbl:sub(1, 5) == "Loot " or lbl:sub(1, 8) == "Collect ")
+end
+
+local function isPointNpcCompleteTarget(task, wp, lbl)
+  if not task or task.type ~= "complete" or not wp then
+    return false
+  end
+  if wp.spots and #wp.spots > 1 then
+    return false
+  end
+  return type(lbl) == "string" and lbl:sub(1, 8) == "Talk to "
 end
 
 function ns.FormatArrowTaskLabel(task)
@@ -996,7 +1046,7 @@ function ns.ResolveArrowTarget(guide, step, trace)
       chosen = objWp
       label = objLabel
       keepDistance = isSpecificLootTarget(incomplete[1], objWp, objLabel)
-      isArea = not keepDistance
+      isArea = not keepDistance and not isPointNpcCompleteTarget(incomplete[1], objWp, objLabel)
       if trace then
         trace.branch = "single_incomplete_task_objective"
         trace.selectedTask = incomplete[1]
@@ -1009,7 +1059,7 @@ function ns.ResolveArrowTarget(guide, step, trace)
         useItem = true
       elseif selectedTask.type == "complete" then
         keepDistance = isSpecificLootTarget(selectedTask, chosen, label)
-        isArea = not keepDistance
+        isArea = not keepDistance and not isPointNpcCompleteTarget(selectedTask, chosen, label)
       elseif selectedTask.type == "accept" and selectedTask.itemId then
         isArea = true
       end
@@ -1124,7 +1174,7 @@ function ns.ResolveArrowTarget(guide, step, trace)
           useItem = true
         elseif selectedTask.type == "complete" then
           keepDistance = isSpecificLootTarget(selectedTask, chosen, bestCand.label)
-          isArea = not keepDistance
+          isArea = not keepDistance and not isPointNpcCompleteTarget(selectedTask, chosen, bestCand.label)
         elseif selectedTask.type == "accept" and selectedTask.itemId then
           isArea = true
         end
@@ -1186,7 +1236,7 @@ function ns.ResolveArrowTarget(guide, step, trace)
         useItem = true
       elseif selectedTask.type == "complete" then
         keepDistance = isSpecificLootTarget(selectedTask, chosen, label)
-        isArea = not keepDistance
+        isArea = not keepDistance and not isPointNpcCompleteTarget(selectedTask, chosen, label)
       elseif selectedTask.type == "accept" and selectedTask.itemId then
         isArea = true
       end

@@ -145,6 +145,20 @@ def summarize_npcs(npc_names: Iterable[str], hint: str | None = None) -> str | N
     return f"Kill {uniq[0]}"
 
 
+def summarize_friendly_npcs(npc_names: Iterable[str]) -> str | None:
+    """Summarize one or more friendly NPC names into a concise 'Talk to ...' effort phrase."""
+    uniq = list(dict.fromkeys(n.strip() for n in npc_names if n and n.strip()))
+    if not uniq:
+        return None
+    if len(uniq) == 1:
+        return f"Talk to {uniq[0]}"
+    if len(uniq) == 2:
+        combined = f"Talk to {uniq[0]} & {uniq[1]}"
+        if len(combined) <= 38:
+            return combined
+    return f"Talk to {uniq[0]}"
+
+
 def _is_use_object(obj_name: str) -> bool:
     low = obj_name.lower()
     return any(low.endswith(suf) for suf in USE_OBJECT_SUFFIXES)
@@ -156,6 +170,7 @@ def make_objective_effort_label(
     target_npc_names: Iterable[str] = (),
     target_obj_names: Iterable[str] = (),
     item_name: str | None = None,
+    friendly_npc: bool = False,
 ) -> str:
     """Build an effort-phrased arrow label for a single quest objective."""
     npcs = [n for n in target_npc_names if n]
@@ -163,14 +178,21 @@ def make_objective_effort_label(
 
     if otype in ("creature", "killcredit"):
         if npcs:
+            if friendly_npc:
+                return summarize_friendly_npcs(npcs) or raw_label
             return summarize_npcs(npcs, hint=raw_label) or raw_label
         return raw_label
 
     if otype == "item":
         if npcs:
-            summary = summarize_npcs(npcs, hint=item_name or raw_label)
-            if summary:
-                return summary
+            if friendly_npc:
+                summary = summarize_friendly_npcs(npcs)
+                if summary:
+                    return summary
+            else:
+                summary = summarize_npcs(npcs, hint=item_name or raw_label)
+                if summary:
+                    return summary
         if objs:
             if len(objs) == 1:
                 verb = "Use" if _is_use_object(objs[0]) else "Loot"
@@ -212,7 +234,19 @@ def make_item_accept_effort_label(
 
 def combine_effort_labels(labels: Iterable[str]) -> str:
     """Combine multiple objective effort labels into one concise arrow label."""
-    uniq = list(dict.fromkeys(lbl.strip() for lbl in labels if lbl and lbl.strip()))
+    expanded: list[str] = []
+    for lbl in labels:
+        s = lbl.strip() if lbl else ""
+        if not s:
+            continue
+        if s.startswith("Kill ") and " & " in s:
+            for part in s[5:].split(" & "):
+                part = part.strip()
+                if part:
+                    expanded.append(f"Kill {part}")
+        else:
+            expanded.append(s)
+    uniq = list(dict.fromkeys(expanded))
     if not uniq:
         return ""
     if len(uniq) == 1:
@@ -224,6 +258,16 @@ def combine_effort_labels(labels: Iterable[str]) -> str:
         summary = summarize_npcs(targets)
         if summary:
             return summary
+
+    # If all objectives are "Talk to <X>", combine cleanly without repeating "Talk to"
+    if all(u.startswith("Talk to ") for u in uniq):
+        targets = [u[8:] for u in uniq]
+        if len(targets) == 2:
+            joined = f"Talk to {targets[0]} & {targets[1]}"
+            if len(joined) <= 38:
+                return joined
+            return f"Talk to {targets[0]} (+1)"
+        return f"Talk to {targets[0]} (+{len(targets) - 1})"
 
     if len(uniq) == 2:
         joined = f"{uniq[0]} & {uniq[1]}"

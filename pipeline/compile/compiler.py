@@ -262,11 +262,43 @@ def class_matches(mask: int | None, player_class: str | None) -> bool:
     return any(mask & bit for bit in class_bits)
 
 
+_KILL_VERB_RE = re.compile(r"\b(?:kill|slay|defeat|destroy)\b", re.IGNORECASE)
+
+
 def is_friendly_vendor(friendly: str | None, faction: str) -> bool:
     if not friendly:
         return False
     code = "A" if faction == "Alliance" else "H"
     return code in friendly
+
+
+def is_non_hostile_npc(
+    friendly: str | None,
+    npc_flags: int | None,
+    faction: str,
+    npc_name: str | None = None,
+    obj_text_json: str | None = None,
+) -> bool:
+    """True if this NPC is friendly to `faction` and should be talked to rather than killed."""
+    if not friendly:
+        return False
+    code = "A" if faction == "Alliance" else "H"
+    is_own_faction_only = friendly == code
+    is_neutral_service = friendly == "AH" and bool(npc_flags)
+    is_explicit_speak = False
+    if friendly == "AH" and npc_name and obj_text_json:
+        is_explicit_speak = bool(
+            re.search(
+                rf"\b(?:speak|talk)\s+(?:with|to)\s+{re.escape(npc_name)}\b",
+                obj_text_json,
+                re.IGNORECASE,
+            )
+        )
+    if not (is_own_faction_only or is_neutral_service or is_explicit_speak):
+        return False
+    if obj_text_json and _KILL_VERB_RE.search(obj_text_json):
+        return False
+    return True
 
 
 def infer_item_count(item_name: str | None, obj_text_json: str | None) -> int:
@@ -301,9 +333,11 @@ def load_zone_quests(
     # Load NPC and object names + spawns on this map
     npc_names: dict[int, str | None] = {}
     npc_friendly: dict[int, str | None] = {}
-    for nid, nname, friendly in cur.execute("SELECT id, name, friendly_to_faction FROM npcs"):
+    npc_flags_map: dict[int, int] = {}
+    for nid, nname, friendly, nflags in cur.execute("SELECT id, name, friendly_to_faction, COALESCE(npc_flags, 0) FROM npcs"):
         npc_names[nid] = nname
         npc_friendly[nid] = friendly
+        npc_flags_map[nid] = int(nflags or 0)
     obj_names = dict(cur.execute("SELECT id, name FROM objects").fetchall())
     item_names = dict(cur.execute("SELECT id, name FROM items").fetchall())
 
@@ -529,26 +563,47 @@ def load_zone_quests(
             tnpcs: set[int] = set()
             tobjs: set[int] = set()
             label = otext or ""
+            friendly_npc = False
 
             if otype == "creature":
                 tnpcs.add(eid)
                 pts.extend(npc_spawns.get(eid, []))
+                friendly_npc = is_non_hostile_npc(
+                    npc_friendly.get(eid), npc_flags_map.get(eid), faction, npc_names.get(eid), obj_text_json
+                )
                 if not label:
-                    label = f"Kill {npc_names.get(eid, f'NPC {eid}')}"
+                    verb = "Talk to" if friendly_npc else "Kill"
+                    label = f"{verb} {npc_names.get(eid, f'NPC {eid}')}"
             elif otype == "object":
                 tobjs.add(eid)
                 pts.extend(obj_spawns.get(eid, []))
                 if not label:
                     label = f"Interact with {obj_names.get(eid, f'Object {eid}')}"
             elif otype == "item":
-                for nid in item_npc_drops.get(eid, []):
-                    if npc_spawns.get(nid):
-                        tnpcs.add(nid)
-                        pts.extend(npc_spawns[nid])
+                friendly_vendor_ids = {
+                    vid for vid in item_vendors.get(eid, [])
+                    if is_friendly_vendor(npc_friendly.get(vid), faction)
+                }
+                drop_nids_on_map = [
+                    nid for nid in item_npc_drops.get(eid, [])
+                    if nid not in friendly_vendor_ids and npc_spawns.get(nid)
+                ]
+                hostile_drop_nids = [
+                    nid for nid in drop_nids_on_map
+                    if not is_non_hostile_npc(
+                        npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                    )
+                ]
+                chosen_drop_nids = hostile_drop_nids if hostile_drop_nids else drop_nids_on_map
+                for nid in chosen_drop_nids:
+                    tnpcs.add(nid)
+                    pts.extend(npc_spawns[nid])
                 for oid in item_obj_drops.get(eid, []):
                     if obj_spawns.get(oid):
                         tobjs.add(oid)
                         pts.extend(obj_spawns[oid])
+                if tnpcs and not tobjs and not hostile_drop_nids:
+                    friendly_npc = True
                 iname = item_names.get(eid, f"Item {eid}")
                 if not label:
                     label = f"Collect {iname}"
@@ -587,8 +642,16 @@ def load_zone_quests(
                     if isinstance(nid, int) and npc_spawns.get(nid):
                         tnpcs.add(nid)
                         pts.extend(npc_spawns[nid])
+                if tnpcs and all(
+                    is_non_hostile_npc(
+                        npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                    )
+                    for nid in tnpcs
+                ):
+                    friendly_npc = True
                 if not label:
-                    label = f"Kill {npc_names.get(eid, qi.name)}"
+                    verb = "Talk to" if friendly_npc else "Kill"
+                    label = f"{verb} {npc_names.get(eid, qi.name)}"
             else:
                 continue
 
@@ -600,6 +663,7 @@ def load_zone_quests(
                 [npc_names.get(nid, "") for nid in sorted(tnpcs)],
                 [obj_names.get(oid, "") for oid in sorted(tobjs)],
                 item_name=eff_item_name,
+                friendly_npc=friendly_npc,
             )
             oi = ObjectiveInfo(
                 quest_id=qid,
@@ -745,9 +809,11 @@ def load_cross_map_quests(
     cur = conn.cursor()
     npc_names: dict[int, str | None] = {}
     npc_friendly: dict[int, str | None] = {}
-    for nid, nname, friendly in cur.execute("SELECT id, name, friendly_to_faction FROM npcs"):
+    npc_flags_map: dict[int, int] = {}
+    for nid, nname, friendly, nflags in cur.execute("SELECT id, name, friendly_to_faction, COALESCE(npc_flags, 0) FROM npcs"):
         npc_names[nid] = nname
         npc_friendly[nid] = friendly
+        npc_flags_map[nid] = int(nflags or 0)
     obj_names = dict(cur.execute("SELECT id, name FROM objects").fetchall())
     item_names = dict(cur.execute("SELECT id, name FROM items").fetchall())
 
@@ -998,10 +1064,24 @@ def load_cross_map_quests(
                         m_objs.add(eid)
                         m_pts.extend(os_[eid])
                 elif otype == "item":
-                    for nid in item_npc_drops.get(eid, []):
-                        if ns.get(nid):
-                            m_npcs.add(nid)
-                            m_pts.extend(ns[nid])
+                    friendly_vendor_ids = {
+                        vid for vid in item_vendors.get(eid, [])
+                        if is_friendly_vendor(npc_friendly.get(vid), faction)
+                    }
+                    drop_nids_on_map = [
+                        nid for nid in item_npc_drops.get(eid, [])
+                        if nid not in friendly_vendor_ids and ns.get(nid)
+                    ]
+                    hostile_drop_nids = [
+                        nid for nid in drop_nids_on_map
+                        if not is_non_hostile_npc(
+                            npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                        )
+                    ]
+                    chosen_drop_nids = hostile_drop_nids if hostile_drop_nids else drop_nids_on_map
+                    for nid in chosen_drop_nids:
+                        m_npcs.add(nid)
+                        m_pts.extend(ns[nid])
                     for oid in item_obj_drops.get(eid, []):
                         if os_.get(oid):
                             m_objs.add(oid)
@@ -1018,14 +1098,27 @@ def load_cross_map_quests(
                     tobjs = m_objs
                     break
 
-            if otype == "creature" and not label:
-                label = f"Kill {npc_names.get(eid, f'NPC {eid}')}"
+            friendly_npc = False
+            if otype == "creature":
+                friendly_npc = is_non_hostile_npc(
+                    npc_friendly.get(eid), npc_flags_map.get(eid), faction, npc_names.get(eid), obj_text_json
+                )
+                if not label:
+                    verb = "Talk to" if friendly_npc else "Kill"
+                    label = f"{verb} {npc_names.get(eid, f'NPC {eid}')}"
             elif otype == "object" and not label:
                 label = f"Interact with {obj_names.get(eid, f'Object {eid}')}"
             elif otype == "item":
                 iname = item_names.get(eid, f"Item {eid}")
                 if not label:
                     label = f"Collect {iname}"
+                if tnpcs and not tobjs and all(
+                    is_non_hostile_npc(
+                        npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                    )
+                    for nid in tnpcs
+                ):
+                    friendly_npc = True
                 if not pts:
                     best_vendor = None
                     for m in obj_map_order:
@@ -1058,8 +1151,17 @@ def load_cross_map_quests(
                             "count": cnt,
                         })
                         continue
-            elif otype == "killcredit" and not label:
-                label = f"Kill {npc_names.get(eid, qi.name)}"
+            elif otype == "killcredit":
+                if tnpcs and all(
+                    is_non_hostile_npc(
+                        npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                    )
+                    for nid in tnpcs
+                ):
+                    friendly_npc = True
+                if not label:
+                    verb = "Talk to" if friendly_npc else "Kill"
+                    label = f"{verb} {npc_names.get(eid, qi.name)}"
             elif otype not in ("creature", "object", "item", "killcredit"):
                 continue
 
@@ -1078,6 +1180,7 @@ def load_cross_map_quests(
                 [npc_names.get(nid, "") for nid in sorted(tnpcs)],
                 [obj_names.get(oid, "") for oid in sorted(tobjs)],
                 item_name=eff_item_name,
+                friendly_npc=friendly_npc,
             )
             oi = ObjectiveInfo(
                 quest_id=qid,
@@ -1679,7 +1782,13 @@ def load_foreign_zone_objectives(
     are excluded.
     """
     cur = conn.cursor()
-    npc_names = dict(cur.execute("SELECT id, name FROM npcs").fetchall())
+    npc_names: dict[int, str | None] = {}
+    npc_friendly: dict[int, str | None] = {}
+    npc_flags_map: dict[int, int] = {}
+    for nid, nname, friendly, nflags in cur.execute("SELECT id, name, friendly_to_faction, COALESCE(npc_flags, 0) FROM npcs"):
+        npc_names[nid] = nname
+        npc_friendly[nid] = friendly
+        npc_flags_map[nid] = int(nflags or 0)
     obj_names = dict(cur.execute("SELECT id, name FROM objects").fetchall())
     item_names = dict(cur.execute("SELECT id, name FROM items").fetchall())
 
@@ -1710,11 +1819,15 @@ def load_foreign_zone_objectives(
         elif stype == "object":
             item_obj_drops[iid].append(sid)
 
+    item_vendors: dict[int, list[int]] = defaultdict(list)
+    for iid, vid in cur.execute("SELECT item_id, npc_id FROM item_vendors"):
+        item_vendors[iid].append(vid)
+
     rows = cur.execute(
         """
         SELECT q.id, q.name, COALESCE(q.required_level, 1), COALESCE(q.quest_level, 1),
                COALESCE(q.required_races, 0), COALESCE(q.required_classes, 0),
-               q.ui_map_id
+               q.ui_map_id, q.objectives_text_json
         FROM quests q
         LEFT JOIN dungeon_area_aliases da ON da.alias_area_id = q.zone_or_sort
         WHERE q.ui_map_id IS NOT NULL
@@ -1733,7 +1846,7 @@ def load_foreign_zone_objectives(
 
     candidate_by_id: dict[int, tuple] = {}
     for r in rows:
-        qid, _, _, _, req_races, req_classes, _ = r
+        qid, _, _, _, req_races, req_classes, _, _ = r
         if qid in in_zone_quest_ids:
             continue
         if not race_matches(req_races, faction, race) or not class_matches(req_classes, player_class):
@@ -1751,7 +1864,7 @@ def load_foreign_zone_objectives(
             raw_objs[row[0]].append(row)
 
     results: list[dict[str, Any]] = []
-    for qid, qname, req_lvl, q_lvl, req_races, req_classes, q_ui_map_id in rows:
+    for qid, qname, req_lvl, q_lvl, req_races, req_classes, q_ui_map_id, obj_text_json in rows:
         if qid not in candidate_by_id:
             continue
         objs = raw_objs.get(qid)
@@ -1773,14 +1886,19 @@ def load_foreign_zone_objectives(
             tobjs: set[int] = set()
             all_maps: set[int] = set()
             label = otext or ""
+            friendly_npc = False
 
             if otype == "creature":
                 all_maps.update(npc_all_maps.get(eid, ()))
                 if npc_spawns.get(eid):
                     tnpcs.add(eid)
                     pts.extend(npc_spawns[eid])
+                friendly_npc = is_non_hostile_npc(
+                    npc_friendly.get(eid), npc_flags_map.get(eid), faction, npc_names.get(eid), obj_text_json
+                )
                 if not label:
-                    label = f"Kill {npc_names.get(eid, f'NPC {eid}')}"
+                    verb = "Talk to" if friendly_npc else "Kill"
+                    label = f"{verb} {npc_names.get(eid, f'NPC {eid}')}"
             elif otype == "object":
                 all_maps.update(obj_all_maps.get(eid, ()))
                 if obj_spawns.get(eid):
@@ -1789,7 +1907,13 @@ def load_foreign_zone_objectives(
                 if not label:
                     label = f"Interact with {obj_names.get(eid, f'Object {eid}')}"
             elif otype == "item":
+                friendly_vendor_ids = {
+                    vid for vid in item_vendors.get(eid, [])
+                    if is_friendly_vendor(npc_friendly.get(vid), faction)
+                }
                 for nid in item_npc_drops.get(eid, []):
+                    if nid in friendly_vendor_ids:
+                        continue
                     all_maps.update(npc_all_maps.get(nid, ()))
                     if npc_spawns.get(nid):
                         tnpcs.add(nid)
@@ -1799,6 +1923,13 @@ def load_foreign_zone_objectives(
                     if obj_spawns.get(oid):
                         tobjs.add(oid)
                         pts.extend(obj_spawns[oid])
+                if tnpcs and not tobjs and all(
+                    is_non_hostile_npc(
+                        npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                    )
+                    for nid in tnpcs
+                ):
+                    friendly_npc = True
                 iname = item_names.get(eid, f"Item {eid}")
                 if not label:
                     label = f"Collect {iname}"
@@ -1809,8 +1940,16 @@ def load_foreign_zone_objectives(
                         if npc_spawns.get(nid):
                             tnpcs.add(nid)
                             pts.extend(npc_spawns[nid])
+                if tnpcs and all(
+                    is_non_hostile_npc(
+                        npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                    )
+                    for nid in tnpcs
+                ):
+                    friendly_npc = True
                 if not label:
-                    label = f"Kill {npc_names.get(eid, qname or f'Quest {qid}')}"
+                    verb = "Talk to" if friendly_npc else "Kill"
+                    label = f"{verb} {npc_names.get(eid, qname or f'Quest {qid}')}"
             else:
                 continue
 
@@ -1832,6 +1971,7 @@ def load_foreign_zone_objectives(
                 [npc_names.get(nid, "") for nid in sorted(tnpcs)],
                 [obj_names.get(oid, "") for oid in sorted(tobjs)],
                 item_name=eff_item_name,
+                friendly_npc=friendly_npc,
             )
 
             results.append({
