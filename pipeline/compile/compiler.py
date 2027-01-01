@@ -127,6 +127,25 @@ class ObjectiveInfo:
 
 
 @dataclass
+class HelperQuestInfo:
+    """Repeatable / 0-XP child helper subquest linked via quests.parent_quest."""
+
+    id: int
+    name: str
+    parent_quest_id: int
+    parent_stage: str  # "turnin" (unlocks auto-complete turn-in) or "complete" (unlocks combat/camp)
+    finisher_type: str  # "npc" or "object"
+    finisher_id: int
+    finisher_name: str | None
+    finisher_pos: tuple[float, float]
+    finisher_map_id: int
+    repeatable: bool = True
+    vendor_items: list[dict[str, Any]] = field(default_factory=list)
+    loot_items: list[dict[str, Any]] = field(default_factory=list)
+    ah_items: list[dict[str, Any]] = field(default_factory=list)
+
+
+@dataclass
 class QuestInfo:
     id: int
     name: str
@@ -172,6 +191,7 @@ class QuestInfo:
     camp_spots: list[tuple[float, float]] = field(default_factory=list)
     vendor_items: list[dict[str, Any]] = field(default_factory=list)
     ah_items: list[dict[str, Any]] = field(default_factory=list)
+    helper_quests: list[HelperQuestInfo] = field(default_factory=list)
     is_auto_complete: bool = False  # delivery / talk-only quest (no kills/loots/triggers)
     quest_flags: int = 0
     time_limit_sec: int | None = None
@@ -757,7 +777,351 @@ def load_zone_quests(
         qi.exclusive_to = [p for p in qi.exclusive_to if p in quests]
 
     _recompute_chain_metrics(quests)
+    load_parent_quest_helpers(
+        conn, quests, [map_id], faction, race, player_class, allow_ah=allow_ah
+    )
     return quests
+
+
+def load_parent_quest_helpers(
+    conn: sqlite3.Connection,
+    quests: dict[int, QuestInfo],
+    map_ids: list[int],
+    faction: str,
+    race: str | None,
+    player_class: str | None = None,
+    *,
+    allow_ah: bool = False,
+) -> None:
+    """Attach repeatable / 0-XP child helper subquests (`quests.parent_quest`) to loaded parent quests.
+
+    Handles Classic/Forever mechanics where a quest requires an instant-turnin helper subquest
+    (e.g. Distracting Jarven q=308 -> buy Thunder Ale for Bitter Rivals q=310; The Dormant Shade
+    q=410 -> loot Candle of Beckoning for Proving Allegiance q=409; Digging Through the Dirt
+    q=254 -> click Eliza's Grave Dirt for Bride of the Embalmer q=253).
+    """
+    if not quests or not map_ids:
+        return
+    cur = conn.cursor()
+    quest_cols = {row[1] for row in cur.execute("PRAGMA table_info(quests)")}
+    if "parent_quest" not in quest_cols:
+        return
+
+    parent_ids = sorted(quests.keys())
+    ph_parents = ",".join("?" for _ in parent_ids)
+    has_src_item = "source_item_id" in quest_cols
+    parent_src_item: dict[int, int] = {}
+    if has_src_item:
+        for pid, src_iid in cur.execute(
+            f"SELECT id, source_item_id FROM quests WHERE id IN ({ph_parents}) AND source_item_id IS NOT NULL",
+            parent_ids,
+        ):
+            parent_src_item[int(pid)] = int(src_iid)
+
+    rows = cur.execute(
+        f"""
+        SELECT q.id, q.name, q.parent_quest,
+               COALESCE(q.required_races, 0), COALESCE(q.required_classes, 0),
+               q.faction, COALESCE(q.xp, 0), COALESCE(q.special_flags, 0),
+               q.objectives_text_json
+        FROM quests q
+        WHERE q.parent_quest IN ({ph_parents})
+          AND q.faction IN (?, 'Both')
+          AND ((COALESCE(q.special_flags, 0) & 1) != 0 OR COALESCE(q.xp, 0) = 0)
+        """,
+        (*parent_ids, faction),
+    ).fetchall()
+    if not rows:
+        return
+
+    cand_rows: dict[int, tuple] = {}
+    for r in rows:
+        hqid = int(r[0])
+        if hqid in quests:
+            continue
+        req_races, req_classes = int(r[3] or 0), int(r[4] or 0)
+        if not race_matches(req_races, faction, race) or not class_matches(req_classes, player_class):
+            continue
+        cand_rows[hqid] = r
+    if not cand_rows:
+        return
+
+    cand_ids = sorted(cand_rows.keys())
+    ph_cands = ",".join("?" for _ in cand_ids)
+    ph_maps = ",".join("?" for _ in map_ids)
+
+    h_starters: dict[int, set[tuple[str, int]]] = defaultdict(set)
+    for hqid, stype, eid in cur.execute(
+        f"SELECT quest_id, starter_type, entity_id FROM quest_starters WHERE quest_id IN ({ph_cands})",
+        cand_ids,
+    ):
+        if stype in ("npc", "object"):
+            h_starters[int(hqid)].add((str(stype), int(eid)))
+
+    h_finishers: dict[int, set[tuple[str, int]]] = defaultdict(set)
+    for hqid, ftype, eid in cur.execute(
+        f"SELECT quest_id, finisher_type, entity_id FROM quest_finishers WHERE quest_id IN ({ph_cands})",
+        cand_ids,
+    ):
+        if ftype in ("npc", "object"):
+            h_finishers[int(hqid)].add((str(ftype), int(eid)))
+
+    h_objs: dict[int, list[tuple[int, str, int, str | None]]] = defaultdict(list)
+    for hqid, oord, otype, eid, otext in cur.execute(
+        f"SELECT quest_id, obj_order, obj_type, entity_id, text FROM quest_objectives "
+        f"WHERE quest_id IN ({ph_cands}) ORDER BY quest_id, obj_order",
+        cand_ids,
+    ):
+        h_objs[int(hqid)].append((int(oord), str(otype), int(eid), otext))
+
+    npc_names: dict[int, str | None] = {}
+    npc_friendly: dict[int, str | None] = {}
+    npc_flags_map: dict[int, int] = {}
+    for nid, nname, friendly, nflags in cur.execute(
+        "SELECT id, name, friendly_to_faction, COALESCE(npc_flags, 0) FROM npcs"
+    ):
+        npc_names[int(nid)] = nname
+        npc_friendly[int(nid)] = friendly
+        npc_flags_map[int(nid)] = int(nflags or 0)
+    obj_names = {int(oid): oname for oid, oname in cur.execute("SELECT id, name FROM objects")}
+    item_names = {int(iid): iname for iid, iname in cur.execute("SELECT id, name FROM items")}
+
+    npc_spawns_by_map: dict[int, dict[int, list[tuple[float, float]]]] = {m: defaultdict(list) for m in map_ids}
+    for nid, m, x, y in cur.execute(
+        f"SELECT npc_id, ui_map_id, x, y FROM npc_spawns WHERE ui_map_id IN ({ph_maps})",
+        map_ids,
+    ):
+        npc_spawns_by_map[int(m)][int(nid)].append((float(x), float(y)))
+
+    obj_spawns_by_map: dict[int, dict[int, list[tuple[float, float]]]] = {m: defaultdict(list) for m in map_ids}
+    for oid, m, x, y in cur.execute(
+        f"SELECT object_id, ui_map_id, x, y FROM object_spawns WHERE ui_map_id IN ({ph_maps})",
+        map_ids,
+    ):
+        obj_spawns_by_map[int(m)][int(oid)].append((float(x), float(y)))
+
+    item_npc_drops: dict[int, list[int]] = defaultdict(list)
+    item_obj_drops: dict[int, list[int]] = defaultdict(list)
+    for iid, stype, sid in cur.execute("SELECT item_id, source_type, source_id FROM item_drops"):
+        if stype == "npc":
+            item_npc_drops[int(iid)].append(int(sid))
+        elif stype == "object":
+            item_obj_drops[int(iid)].append(int(sid))
+
+    item_vendors: dict[int, list[int]] = defaultdict(list)
+    for iid, vid in cur.execute("SELECT item_id, npc_id FROM item_vendors"):
+        item_vendors[int(iid)].append(int(vid))
+
+    resolved_by_parent: dict[int, list[HelperQuestInfo]] = defaultdict(list)
+
+    for hqid in cand_ids:
+        r = cand_rows[hqid]
+        hname = str(r[1])
+        pid = int(r[2])
+        special_flags = int(r[7] or 0)
+        obj_text_json = r[8]
+        parent_qi = quests.get(pid)
+        if not parent_qi:
+            continue
+
+        # Only instant-turnin / interaction helpers (starter == finisher)
+        shared = sorted(h_starters.get(hqid, set()) & h_finishers.get(hqid, set()))
+        if not shared:
+            continue
+
+        pref_maps: list[int] = []
+        for pm in (parent_qi.finisher_map_id, parent_qi.starter_map_id, *map_ids):
+            if pm is not None and pm in npc_spawns_by_map and pm not in pref_maps:
+                pref_maps.append(pm)
+
+        fin_choice: tuple[str, int, str | None, tuple[float, float], int] | None = None
+        for m in pref_maps:
+            for etype, eid in shared:
+                pts = (
+                    npc_spawns_by_map[m].get(eid, [])
+                    if etype == "npc"
+                    else obj_spawns_by_map[m].get(eid, [])
+                )
+                if pts:
+                    c, _ = primary_cluster(pts)
+                    if c:
+                        ename = npc_names.get(eid) if etype == "npc" else obj_names.get(eid)
+                        fin_choice = (etype, eid, ename, c, m)
+                        break
+            if fin_choice:
+                break
+        if not fin_choice:
+            continue
+
+        ftype, fid, fname, fpos, fmap = fin_choice
+        parent_stage = "turnin" if parent_qi.is_auto_complete else "complete"
+        h_info = HelperQuestInfo(
+            id=hqid,
+            name=hname,
+            parent_quest_id=pid,
+            parent_stage=parent_stage,
+            finisher_type=ftype,
+            finisher_id=fid,
+            finisher_name=fname,
+            finisher_pos=fpos,
+            finisher_map_id=fmap,
+            repeatable=bool(special_flags & 1),
+        )
+
+        # Resolve item objectives on the helper quest
+        unresolved = False
+        src_iid = parent_src_item.get(pid)
+        item_map_order = [fmap] + [m for m in pref_maps if m != fmap]
+        for _, otype, eid, otext in h_objs.get(hqid, ()):
+            if otype != "item":
+                # Skip holiday emote/creature helpers (not item-based triggers)
+                unresolved = True
+                break
+            if src_iid is not None and eid == src_iid:
+                # Item already provided on accept of the parent quest
+                continue
+
+            iname = item_names.get(eid) or f"Item {eid}"
+            cnt = infer_item_count(iname, obj_text_json)
+            friendly_vendor_ids = {
+                vid for vid in item_vendors.get(eid, [])
+                if is_friendly_vendor(npc_friendly.get(vid), faction)
+            }
+
+            # Check non-vendor drops on allowed maps
+            drop_pts: list[tuple[float, float]] = []
+            drop_map: int | None = None
+            tnpcs: set[int] = set()
+            tobjs: set[int] = set()
+            for m in item_map_order:
+                ns = npc_spawns_by_map[m]
+                os_map = obj_spawns_by_map[m]
+                drop_nids = [
+                    nid for nid in item_npc_drops.get(eid, [])
+                    if nid not in friendly_vendor_ids and ns.get(nid)
+                ]
+                hostile_nids = [
+                    nid for nid in drop_nids
+                    if not is_non_hostile_npc(
+                        npc_friendly.get(nid), npc_flags_map.get(nid), faction, npc_names.get(nid), obj_text_json
+                    )
+                ]
+                chosen_nids = hostile_nids if hostile_nids else drop_nids
+                m_pts: list[tuple[float, float]] = []
+                m_npcs: set[int] = set()
+                m_objs: set[int] = set()
+                for nid in chosen_nids:
+                    m_npcs.add(nid)
+                    m_pts.extend(ns[nid])
+                for oid in item_obj_drops.get(eid, []):
+                    if os_map.get(oid):
+                        m_objs.add(oid)
+                        m_pts.extend(os_map[oid])
+                if m_pts:
+                    drop_pts = m_pts
+                    drop_map = m
+                    tnpcs = m_npcs
+                    tobjs = m_objs
+                    break
+
+            if not drop_pts:
+                # Zero drops on allowed maps -> check friendly vendors on allowed maps, else AH
+                best_vendor: tuple[float, int, int, str, tuple[float, float]] | None = None
+                for m in item_map_order:
+                    ns = npc_spawns_by_map[m]
+                    for vid in item_vendors.get(eid, []):
+                        if ns.get(vid) and is_friendly_vendor(npc_friendly.get(vid), faction):
+                            vc, _ = primary_cluster(ns[vid])
+                            if vc:
+                                d_to_fin = dist(vc, fpos) if m == fmap else 10.0 + dist(vc, fpos)
+                                if best_vendor is None or d_to_fin < best_vendor[0]:
+                                    best_vendor = (d_to_fin, m, vid, npc_names.get(vid) or f"Vendor {vid}", vc)
+                if best_vendor:
+                    _, vm, vid, vname, vc = best_vendor
+                    h_info.vendor_items.append({
+                        "itemId": eid,
+                        "itemName": iname,
+                        "count": cnt,
+                        "vendorNpcId": vid,
+                        "vendorName": vname,
+                        "pos": vc,
+                        "mapId": vm,
+                        "helperQuestId": hqid,
+                        "parentQuestId": pid,
+                        "parentStage": parent_stage,
+                    })
+                    continue
+                elif not item_npc_drops.get(eid) and not item_obj_drops.get(eid):
+                    if not allow_ah:
+                        unresolved = True
+                        break
+                    h_info.ah_items.append({
+                        "itemId": eid,
+                        "itemName": iname,
+                        "count": cnt,
+                        "helperQuestId": hqid,
+                        "parentQuestId": pid,
+                        "parentStage": parent_stage,
+                    })
+                    continue
+                else:
+                    unresolved = True
+                    break
+
+            centroid, spots = primary_cluster(drop_pts)
+            if not centroid or drop_map is None:
+                unresolved = True
+                break
+            is_obj_only = bool(tobjs) and not tnpcs
+            single_oid = next(iter(tobjs)) if is_obj_only and len(tobjs) == 1 else None
+            single_oname = obj_names.get(single_oid) if single_oid is not None else None
+            if single_oname:
+                li_label = f"Loot {cnt}x [{iname}] from {single_oname}"
+                li_arrow = f"Loot {single_oname}"
+            else:
+                li_label = otext or f"Collect {cnt}x [{iname}]"
+                li_arrow = make_objective_effort_label(
+                    "item",
+                    li_label,
+                    [npc_names.get(nid, "") for nid in sorted(tnpcs)],
+                    [obj_names.get(oid, "") for oid in sorted(tobjs)],
+                    item_name=iname,
+                )
+            h_info.loot_items.append({
+                "itemId": eid,
+                "itemName": iname,
+                "count": cnt,
+                "helperQuestId": hqid,
+                "parentQuestId": pid,
+                "parentStage": parent_stage,
+                "pos": centroid,
+                "spots": spots,
+                "mapId": drop_map,
+                "objectId": single_oid,
+                "npcIds": sorted(tnpcs)[:6] if tnpcs else None,
+                "targetNpcs": set(tnpcs),
+                "targetObjects": set(tobjs),
+                "spawns": drop_pts,
+                "label": li_label,
+                "arrowLabel": li_arrow,
+                "isObjectOnly": is_obj_only,
+            })
+
+        if unresolved:
+            continue
+        resolved_by_parent[pid].append(h_info)
+
+    # Filter decoy/redundant empty-objective helpers when a parent already has item-bearing helper(s)
+    # (e.g. drops Guarded Thunderbrew Barrel q=403 alongside Distracting Jarven q=308 on q=310,
+    # and drops Candles of Beckoning q=431 alongside The Dormant Shade q=410 on q=409).
+    for pid, helpers in resolved_by_parent.items():
+        has_item_helper = any(h.vendor_items or h.loot_items or h.ah_items for h in helpers)
+        kept = (
+            [h for h in helpers if h.vendor_items or h.loot_items or h.ah_items]
+            if has_item_helper
+            else helpers
+        )
+        quests[pid].helper_quests = sorted(kept, key=lambda h: h.id)
 
 
 def _recompute_chain_metrics(quests: dict[int, QuestInfo]) -> None:
@@ -1251,6 +1615,9 @@ def load_cross_map_quests(
         qi.exclusive_to = list(exclusive_to[qid])
         quests[qid] = qi
 
+    load_parent_quest_helpers(
+        conn, quests, map_ids, faction, race, player_class, allow_ah=allow_ah
+    )
     return quests
 
 

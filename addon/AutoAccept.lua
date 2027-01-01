@@ -181,6 +181,50 @@ function ns.GetStepTurninQuests()
   return getStepQuests("turnin", true)
 end
 
+-- Returns lookup tables (byId, byTitle) of ready repeatable helper turn-in quests
+-- on the active step (excluding ones whose same-step item prerequisite is still incomplete).
+local function getStepRepeatableTurninQuests()
+  local guide = ns.GetActiveGuide and ns.GetActiveGuide()
+  if not guide or not ns.GetVisibleSteps then
+    return nil, nil
+  end
+  local visible = ns.GetVisibleSteps(guide, 1)
+  local step = visible and visible[1]
+  if not step or not step.tasks then
+    return nil, nil
+  end
+  local blockedItemQuests = {}
+  for ti = 1, #step.tasks do
+    local task = step.tasks[ti]
+    if task.type == "item" and task.questId and ns.EvalOnlyIf(task.onlyIf, task) then
+      if not ns.EvalTask(guide.id, step, ti, task) then
+        blockedItemQuests[task.questId] = true
+      end
+    end
+  end
+  local byId, byTitle = {}, {}
+  local hasAny = false
+  for ti = 1, #step.tasks do
+    local task = step.tasks[ti]
+    if task.type == "turnin" and task.repeatable and task.questId
+      and not blockedItemQuests[task.questId]
+      and ns.EvalOnlyIf(task.onlyIf, task) then
+      if not ns.EvalTask(guide.id, step, ti, task) then
+        byId[task.questId] = true
+        local title = task.label and task.label:match("%[(.-)%]")
+        if title and title ~= "" then
+          byTitle[title] = true
+        end
+        hasAny = true
+      end
+    end
+  end
+  if not hasAny then
+    return nil, nil
+  end
+  return byId, byTitle
+end
+
 local function matchesWanted(questId, title, byId, byTitle)
   if questId and questId > 0 then
     return byId[questId] == true
@@ -206,8 +250,13 @@ function ns.HandleQuestAccepted(arg1, arg2)
 end
 
 function ns.HandleQuestTurnedIn(questId)
-  if questId and questId > 0 and ns.MarkQuestCompleted then
-    ns.MarkQuestCompleted(questId)
+  if questId and questId > 0 then
+    if ns.MarkQuestCompleted then
+      ns.MarkQuestCompleted(questId)
+    end
+    if ns.MarkRepeatableQuestTurnedIn then
+      ns.MarkRepeatableQuestTurnedIn(questId)
+    end
   end
   if pendingTurninQuestId and questId == pendingTurninQuestId then
     sessionActed = true
@@ -245,28 +294,42 @@ function ns.HandleGossipShow()
     end
   end
 
-  if canAccept and C_GossipInfo.GetAvailableQuests and C_GossipInfo.SelectAvailableQuest then
+  if (canAccept or canTurnin) and C_GossipInfo.GetAvailableQuests and C_GossipInfo.SelectAvailableQuest then
     local quests = C_GossipInfo.GetAvailableQuests()
     if quests and #quests > 0 then
-      local acceptById, acceptByTitle = ns.GetStepAcceptQuests()
-      if acceptById then
-        for i = 1, #quests do
-          local q = quests[i]
-          if q and matchesWanted(q.questID, q.title, acceptById, acceptByTitle) and q.questID then
-            C_GossipInfo.SelectAvailableQuest(q.questID)
-            return true
+      if canTurnin then
+        local repById, repByTitle = getStepRepeatableTurninQuests()
+        if repById then
+          for i = 1, #quests do
+            local q = quests[i]
+            if q and q.questID and matchesWanted(q.questID, q.title, repById, repByTitle) then
+              C_GossipInfo.SelectAvailableQuest(q.questID)
+              return true
+            end
           end
         end
       end
-      if pendingTurnin then
-        local nextById, nextByTitle = getStepAcceptQuestsWithAssumed(pendingTurnin)
-        if nextById then
+      if canAccept then
+        local acceptById, acceptByTitle = ns.GetStepAcceptQuests()
+        if acceptById then
           for i = 1, #quests do
             local q = quests[i]
-            if q and matchesWanted(q.questID, q.title, nextById, nextByTitle) and q.questID then
-              promotePendingTurnin(pendingTurnin, pendingNpc)
+            if q and matchesWanted(q.questID, q.title, acceptById, acceptByTitle) and q.questID then
               C_GossipInfo.SelectAvailableQuest(q.questID)
               return true
+            end
+          end
+        end
+        if pendingTurnin then
+          local nextById, nextByTitle = getStepAcceptQuestsWithAssumed(pendingTurnin)
+          if nextById then
+            for i = 1, #quests do
+              local q = quests[i]
+              if q and matchesWanted(q.questID, q.title, nextById, nextByTitle) and q.questID then
+                promotePendingTurnin(pendingTurnin, pendingNpc)
+                C_GossipInfo.SelectAvailableQuest(q.questID)
+                return true
+              end
             end
           end
         end
@@ -317,27 +380,12 @@ function ns.HandleQuestGreeting()
     end
   end
 
-  if canAccept and GetNumAvailableQuests and SelectAvailableQuest then
+  if (canAccept or canTurnin) and GetNumAvailableQuests and SelectAvailableQuest then
     local count = GetNumAvailableQuests() or 0
     if count > 0 then
-      local acceptById, acceptByTitle = ns.GetStepAcceptQuests()
-      if acceptById then
-        for i = 1, count do
-          local questId = nil
-          if GetAvailableQuestInfo then
-            local _, _, _, _, qid = GetAvailableQuestInfo(i)
-            questId = qid
-          end
-          local title = GetAvailableTitle and GetAvailableTitle(i)
-          if matchesWanted(questId, title, acceptById, acceptByTitle) then
-            SelectAvailableQuest(i)
-            return true
-          end
-        end
-      end
-      if pendingTurnin then
-        local nextById, nextByTitle = getStepAcceptQuestsWithAssumed(pendingTurnin)
-        if nextById then
+      if canTurnin then
+        local repById, repByTitle = getStepRepeatableTurninQuests()
+        if repById then
           for i = 1, count do
             local questId = nil
             if GetAvailableQuestInfo then
@@ -345,10 +393,44 @@ function ns.HandleQuestGreeting()
               questId = qid
             end
             local title = GetAvailableTitle and GetAvailableTitle(i)
-            if matchesWanted(questId, title, nextById, nextByTitle) then
-              promotePendingTurnin(pendingTurnin, pendingNpc)
+            if matchesWanted(questId, title, repById, repByTitle) then
               SelectAvailableQuest(i)
               return true
+            end
+          end
+        end
+      end
+      if canAccept then
+        local acceptById, acceptByTitle = ns.GetStepAcceptQuests()
+        if acceptById then
+          for i = 1, count do
+            local questId = nil
+            if GetAvailableQuestInfo then
+              local _, _, _, _, qid = GetAvailableQuestInfo(i)
+              questId = qid
+            end
+            local title = GetAvailableTitle and GetAvailableTitle(i)
+            if matchesWanted(questId, title, acceptById, acceptByTitle) then
+              SelectAvailableQuest(i)
+              return true
+            end
+          end
+        end
+        if pendingTurnin then
+          local nextById, nextByTitle = getStepAcceptQuestsWithAssumed(pendingTurnin)
+          if nextById then
+            for i = 1, count do
+              local questId = nil
+              if GetAvailableQuestInfo then
+                local _, _, _, _, qid = GetAvailableQuestInfo(i)
+                questId = qid
+              end
+              local title = GetAvailableTitle and GetAvailableTitle(i)
+              if matchesWanted(questId, title, nextById, nextByTitle) then
+                promotePendingTurnin(pendingTurnin, pendingNpc)
+                SelectAvailableQuest(i)
+                return true
+              end
             end
           end
         end

@@ -286,12 +286,15 @@ local function recordLootedCorpses()
   return changed
 end
 
-events:SetScript("OnEvent", function(_, event)
+events:SetScript("OnEvent", function(_, event, arg1)
   if event == "LOOT_OPENED" then
     if recordLootedCorpses() then
       ns.RefreshUI()
     end
     return
+  end
+  if event == "QUEST_TURNED_IN" and arg1 and ns.MarkRepeatableQuestTurnedIn then
+    ns.MarkRepeatableQuestTurnedIn(arg1)
   end
   if event == "TRAINER_CLOSED" then
     local db = ns.InitDB()

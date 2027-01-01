@@ -40,7 +40,8 @@ WAYPOINT_KEY_ORDER = ["mapId", "x", "y", "radius", "spots"]
 ONLYIF_KEY_ORDER = ["races", "classes", "skills", "questsCompleted", "questsNotCompleted", "questsActive", "minLevel", "maxLevel"]
 SKILL_KEY_ORDER = ["id", "name", "minRank"]
 TASK_KEY_ORDER = [
-    "type", "questId", "objIndex", "label", "arrowLabel", "objectives", "objectiveArrowLabels",
+    "type", "questId", "parentQuestId", "parentStage", "repeatable",
+    "objIndex", "label", "arrowLabel", "objectives", "objectiveArrowLabels",
     "npcId", "npcName", "npcIds",
     "objectId", "itemId", "count", "vendorNpcId", "vendorName",
     "questLevel", "chainXp", "chainTimeSec",

@@ -17,7 +17,9 @@ from typing import Any, Literal
 
 from hubs import HubOverride, get_hub_overrides
 
-EventKind = Literal["accept", "item_accept", "camp", "vendor", "turnin"]
+EventKind = Literal[
+    "accept", "item_accept", "camp", "vendor", "turnin", "helper_item", "helper_turnin"
+]
 
 # Classic WoW base run speed is 7.0 yds/sec.
 RUN_SPEED_YDS_PER_SEC = 7.0
@@ -165,6 +167,8 @@ class EventNode:
     multi_point_object: bool = False
     time_limit_sec: int | None = None
     stay_alive: bool = False
+    helper_quest: Any | None = None
+    helper_item: dict[str, Any] | None = None
 
 
 @dataclass
@@ -586,6 +590,67 @@ def build_quest_graph(
                 "vendor_item": vi,
             })
 
+        # 3b. Repeatable / 0-XP parent_quest helper subquests (if any)
+        for h in getattr(q, "helper_quests", ()):
+            for vi in h.vendor_items:
+                hub_point_indices.append(len(raw_events))
+                hub_point_coords.append(vi["pos"])
+                hub_point_npcs.append(vi.get("vendorNpcId"))
+                raw_events.append({
+                    "kind": "vendor",
+                    "quest_id": qid,
+                    "pos": vi["pos"],
+                    "is_hub": True,
+                    "xp": 0,
+                    "req_level": q.required_level,
+                    "quest_level": q.quest_level,
+                    "work_time": WORK_TIME_NPC,
+                    "log_delta": 0,
+                    "camp_npcs": frozenset(),
+                    "camp_objs": frozenset(),
+                    "vendor_item": vi,
+                    "helper_quest": h,
+                })
+            for li in h.loot_items:
+                is_obj_only = bool(li.get("isObjectOnly"))
+                raw_events.append({
+                    "kind": "helper_item",
+                    "quest_id": qid,
+                    "pos": li["pos"],
+                    "is_hub": False,
+                    "xp": 0,
+                    "req_level": q.required_level,
+                    "quest_level": q.quest_level,
+                    "work_time": WORK_TIME_NPC if is_obj_only else WORK_TIME_CAMP_BASE,
+                    "log_delta": 0,
+                    "camp_npcs": frozenset(li.get("targetNpcs", ())),
+                    "camp_objs": frozenset(li.get("targetObjects", ())),
+                    "vendor_item": None,
+                    "multi_point_object": is_obj_only,
+                    "helper_quest": h,
+                    "helper_item": li,
+                })
+            ht_is_hub = (h.parent_stage == "turnin")
+            if ht_is_hub:
+                hub_point_indices.append(len(raw_events))
+                hub_point_coords.append(h.finisher_pos)
+                hub_point_npcs.append(h.finisher_id if h.finisher_type == "npc" else None)
+            raw_events.append({
+                "kind": "helper_turnin",
+                "quest_id": qid,
+                "pos": h.finisher_pos,
+                "is_hub": ht_is_hub,
+                "xp": 0,
+                "req_level": q.required_level,
+                "quest_level": q.quest_level,
+                "work_time": WORK_TIME_NPC,
+                "log_delta": 0,
+                "camp_npcs": frozenset({h.finisher_id}) if (not ht_is_hub and h.finisher_type == "npc") else frozenset(),
+                "camp_objs": frozenset({h.finisher_id}) if (not ht_is_hub and h.finisher_type == "object") else frozenset(),
+                "vendor_item": None,
+                "helper_quest": h,
+            })
+
         # 4. Turn-in event
         hub_point_indices.append(len(raw_events))
         hub_point_coords.append(q.finisher_pos)
@@ -620,9 +685,12 @@ def build_quest_graph(
     node_lookup: dict[tuple[int, str], int] = {}
     camp_nodes_by_quest: dict[int, list[int]] = defaultdict(list)
     vendor_nodes_by_quest: dict[int, list[int]] = defaultdict(list)
+    helper_item_nodes: dict[tuple[int, int], list[int]] = defaultdict(list)
+    helper_turnin_nodes: dict[tuple[int, int], int] = {}
 
     for idx, ev in enumerate(raw_events):
         q_ref = active_quests[ev["quest_id"]]
+        hq = ev.get("helper_quest")
         node = EventNode(
             idx=idx,
             kind=ev["kind"],
@@ -642,10 +710,19 @@ def build_quest_graph(
             multi_point_object=ev.get("multi_point_object", False),
             time_limit_sec=getattr(q_ref, "time_limit_sec", None),
             stay_alive=bool(getattr(q_ref, "stay_alive", False)),
+            helper_quest=hq,
+            helper_item=ev.get("helper_item"),
         )
         nodes.append(node)
         if ev["kind"] == "vendor":
-            vendor_nodes_by_quest[ev["quest_id"]].append(idx)
+            if hq is not None:
+                helper_item_nodes[(ev["quest_id"], hq.id)].append(idx)
+            else:
+                vendor_nodes_by_quest[ev["quest_id"]].append(idx)
+        elif ev["kind"] == "helper_item" and hq is not None:
+            helper_item_nodes[(ev["quest_id"], hq.id)].append(idx)
+        elif ev["kind"] == "helper_turnin" and hq is not None:
+            helper_turnin_nodes[(ev["quest_id"], hq.id)] = idx
         elif ev["kind"] == "camp":
             camp_nodes_by_quest[ev["quest_id"]].append(idx)
             node_lookup.setdefault((ev["quest_id"], "camp"), idx)
@@ -677,15 +754,33 @@ def build_quest_graph(
         mid_nodes.extend(camp_nodes_by_quest.get(qid, []))
         mid_nodes.extend(vendor_nodes_by_quest.get(qid, []))
 
+        q = active_quests[qid]
+        q_helpers = list(getattr(q, "helper_quests", ()))
         if mid_nodes:
             for m in mid_nodes:
                 add_edge(acc, m)
                 add_edge(m, trn)
-        else:
+        elif not q_helpers:
             add_edge(acc, trn)
 
+        for h in q_helpers:
+            ht = helper_turnin_nodes.get((qid, h.id))
+            if ht is None:
+                continue
+            h_items = helper_item_nodes.get((qid, h.id), [])
+            if h_items:
+                for hi in h_items:
+                    add_edge(acc, hi)
+                    add_edge(hi, ht)
+            else:
+                add_edge(acc, ht)
+            if h.parent_stage == "complete" and camp_nodes_by_quest.get(qid):
+                for cn in camp_nodes_by_quest[qid]:
+                    add_edge(ht, cn)
+            else:
+                add_edge(ht, trn)
+
         # Inter-quest prerequisite edges
-        q = active_quests[qid]
         for pid in q.prereq_group:
             p_trn = node_lookup.get((pid, "turnin"))
             if p_trn is not None:
@@ -773,7 +868,10 @@ def build_quest_graph(
 
     # Precompute camp overlap adjacency
     overlap_mut: list[set[int]] = [set() for _ in range(n)]
-    camp_idxs = [i for i, nd in enumerate(nodes) if nd.kind in ("camp", "item_accept")]
+    camp_idxs = [
+        i for i, nd in enumerate(nodes)
+        if nd.hub_id is None and nd.kind in ("camp", "item_accept", "helper_item", "helper_turnin")
+    ]
     for a_pos in range(len(camp_idxs)):
         i = camp_idxs[a_pos]
         ni = nodes[i]
@@ -781,7 +879,12 @@ def build_quest_graph(
             j = camp_idxs[b_pos]
             nj = nodes[j]
             overlaps = False
-            if ni.camp_npcs & nj.camp_npcs:
+            if ni.kind == "helper_turnin" or nj.kind == "helper_turnin":
+                # Non-hub helper triggers only merge with their own parent quest's nearby camp
+                other = nj if ni.kind == "helper_turnin" else ni
+                if other.kind == "camp" and ni.quest_id == nj.quest_id and _norm_dist(ni.pos, nj.pos) <= 0.025:
+                    overlaps = True
+            elif ni.camp_npcs & nj.camp_npcs:
                 overlaps = True
             elif ni.camp_objs & nj.camp_objs:
                 overlaps = True
@@ -1052,6 +1155,70 @@ def build_multi_zone_graph(
                     "vendor_item": vi,
                 })
 
+            for h in getattr(q, "helper_quests", ()):
+                for vi in h.vendor_items:
+                    v_mid = vi.get("mapId") or h.finisher_map_id or f_mid
+                    hub_points_by_map[v_mid].append((len(raw_events), vi["pos"], vi.get("vendorNpcId")))
+                    raw_events.append({
+                        "kind": "vendor",
+                        "quest_id": qid,
+                        "map_id": v_mid,
+                        "pos": vi["pos"],
+                        "is_hub": True,
+                        "xp": 0,
+                        "req_level": q.required_level,
+                        "quest_level": q.quest_level,
+                        "work_time": WORK_TIME_NPC,
+                        "log_delta": 0,
+                        "camp_npcs": frozenset(),
+                        "camp_objs": frozenset(),
+                        "vendor_item": vi,
+                        "helper_quest": h,
+                    })
+                for li in h.loot_items:
+                    l_mid = li.get("mapId") or h.finisher_map_id or f_mid
+                    is_obj_only = bool(li.get("isObjectOnly"))
+                    raw_events.append({
+                        "kind": "helper_item",
+                        "quest_id": qid,
+                        "map_id": l_mid,
+                        "pos": li["pos"],
+                        "is_hub": False,
+                        "xp": 0,
+                        "req_level": q.required_level,
+                        "quest_level": q.quest_level,
+                        "work_time": WORK_TIME_NPC if is_obj_only else WORK_TIME_CAMP_BASE,
+                        "log_delta": 0,
+                        "camp_npcs": frozenset(li.get("targetNpcs", ())),
+                        "camp_objs": frozenset(li.get("targetObjects", ())),
+                        "vendor_item": None,
+                        "multi_point_object": is_obj_only,
+                        "helper_quest": h,
+                        "helper_item": li,
+                    })
+                ht_mid = h.finisher_map_id or f_mid
+                ht_is_hub = (h.parent_stage == "turnin")
+                if ht_is_hub:
+                    hub_points_by_map[ht_mid].append(
+                        (len(raw_events), h.finisher_pos, h.finisher_id if h.finisher_type == "npc" else None)
+                    )
+                raw_events.append({
+                    "kind": "helper_turnin",
+                    "quest_id": qid,
+                    "map_id": ht_mid,
+                    "pos": h.finisher_pos,
+                    "is_hub": ht_is_hub,
+                    "xp": 0,
+                    "req_level": q.required_level,
+                    "quest_level": q.quest_level,
+                    "work_time": WORK_TIME_NPC,
+                    "log_delta": 0,
+                    "camp_npcs": frozenset({h.finisher_id}) if (not ht_is_hub and h.finisher_type == "npc") else frozenset(),
+                    "camp_objs": frozenset({h.finisher_id}) if (not ht_is_hub and h.finisher_type == "object") else frozenset(),
+                    "vendor_item": None,
+                    "helper_quest": h,
+                })
+
             hub_points_by_map[f_mid].append(
                 (len(raw_events), q.finisher_pos, q.finisher_id if q.finisher_type == "npc" else None)
             )
@@ -1106,9 +1273,12 @@ def build_multi_zone_graph(
     node_lookup: dict[tuple[int, str], int] = {}
     camp_nodes_by_quest: dict[int, list[int]] = defaultdict(list)
     vendor_nodes_by_quest: dict[int, list[int]] = defaultdict(list)
+    helper_item_nodes: dict[tuple[int, int], list[int]] = defaultdict(list)
+    helper_turnin_nodes: dict[tuple[int, int], int] = {}
 
     for idx, ev in enumerate(raw_events):
         q_ref = active_quests[ev["quest_id"]]
+        hq = ev.get("helper_quest")
         node = EventNode(
             idx=idx,
             kind=ev["kind"],
@@ -1128,10 +1298,19 @@ def build_multi_zone_graph(
             multi_point_object=ev.get("multi_point_object", False),
             time_limit_sec=getattr(q_ref, "time_limit_sec", None),
             stay_alive=bool(getattr(q_ref, "stay_alive", False)),
+            helper_quest=hq,
+            helper_item=ev.get("helper_item"),
         )
         nodes.append(node)
         if ev["kind"] == "vendor":
-            vendor_nodes_by_quest[ev["quest_id"]].append(idx)
+            if hq is not None:
+                helper_item_nodes[(ev["quest_id"], hq.id)].append(idx)
+            else:
+                vendor_nodes_by_quest[ev["quest_id"]].append(idx)
+        elif ev["kind"] == "helper_item" and hq is not None:
+            helper_item_nodes[(ev["quest_id"], hq.id)].append(idx)
+        elif ev["kind"] == "helper_turnin" and hq is not None:
+            helper_turnin_nodes[(ev["quest_id"], hq.id)] = idx
         elif ev["kind"] == "camp":
             camp_nodes_by_quest[ev["quest_id"]].append(idx)
             node_lookup.setdefault((ev["quest_id"], "camp"), idx)
@@ -1161,14 +1340,32 @@ def build_multi_zone_graph(
         mid_nodes: list[int] = []
         mid_nodes.extend(camp_nodes_by_quest.get(qid, []))
         mid_nodes.extend(vendor_nodes_by_quest.get(qid, []))
+        q = active_quests[qid]
+        q_helpers = list(getattr(q, "helper_quests", ()))
         if mid_nodes:
             for m in mid_nodes:
                 add_edge(acc, m)
                 add_edge(m, trn)
-        else:
+        elif not q_helpers:
             add_edge(acc, trn)
 
-        q = active_quests[qid]
+        for h in q_helpers:
+            ht = helper_turnin_nodes.get((qid, h.id))
+            if ht is None:
+                continue
+            h_items = helper_item_nodes.get((qid, h.id), [])
+            if h_items:
+                for hi in h_items:
+                    add_edge(acc, hi)
+                    add_edge(hi, ht)
+            else:
+                add_edge(acc, ht)
+            if h.parent_stage == "complete" and camp_nodes_by_quest.get(qid):
+                for cn in camp_nodes_by_quest[qid]:
+                    add_edge(ht, cn)
+            else:
+                add_edge(ht, trn)
+
         for pid in q.prereq_group:
             p_trn = node_lookup.get((pid, "turnin"))
             if p_trn is not None:
@@ -1266,7 +1463,10 @@ def build_multi_zone_graph(
 
     # Precompute camp overlap adjacency (strictly intra-zone)
     overlap_mut: list[set[int]] = [set() for _ in range(n)]
-    camp_idxs = [i for i, nd in enumerate(nodes) if nd.kind in ("camp", "item_accept")]
+    camp_idxs = [
+        i for i, nd in enumerate(nodes)
+        if nd.hub_id is None and nd.kind in ("camp", "item_accept", "helper_item", "helper_turnin")
+    ]
     for a_pos in range(len(camp_idxs)):
         i = camp_idxs[a_pos]
         ni = nodes[i]
@@ -1276,7 +1476,11 @@ def build_multi_zone_graph(
             if ni.map_id != nj.map_id:
                 continue
             overlaps = False
-            if ni.camp_npcs & nj.camp_npcs:
+            if ni.kind == "helper_turnin" or nj.kind == "helper_turnin":
+                other = nj if ni.kind == "helper_turnin" else ni
+                if other.kind == "camp" and ni.quest_id == nj.quest_id and _norm_dist(ni.pos, nj.pos) <= 0.025:
+                    overlaps = True
+            elif ni.camp_npcs & nj.camp_npcs:
                 overlaps = True
             elif ni.camp_objs & nj.camp_objs:
                 overlaps = True

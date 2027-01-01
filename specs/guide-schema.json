@@ -374,6 +374,21 @@
               "properties": {
                 "type": { "const": "turnin" },
                 "questId": { "type": "integer", "minimum": 1 },
+                "parentQuestId": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Parent quest assisted by this repeatable helper turn-in (e.g. Distracting Jarven -> Bitter Rivals)."
+                },
+                "parentStage": {
+                  "type": "string",
+                  "enum": ["complete", "turnin"],
+                  "description": "Stage of parentQuestId unlocked by this helper ('complete' = satisfied once parent is complete or turned in; 'turnin' = satisfied only once parent is turned in)."
+                },
+                "repeatable": {
+                  "type": "boolean",
+                  "default": false,
+                  "description": "True for repeatable instant-turnin helper quests whose completion is tracked per-session via QUEST_TURNED_IN."
+                },
                 "npcId": { "type": "integer", "minimum": 1 },
                 "npcName": { "type": "string" },
                 "objectId": { "type": "integer", "minimum": 1 }
@@ -399,8 +414,28 @@
                 "type": { "const": "item" },
                 "itemId": { "type": "integer", "minimum": 1 },
                 "count": { "type": "integer", "minimum": 1, "default": 1 },
+                "questId": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Optional quest (or helper subquest) that consumes this item."
+                },
+                "parentQuestId": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Optional parent quest assisted when this item is for a helper subquest."
+                },
+                "parentStage": {
+                  "type": "string",
+                  "enum": ["complete", "turnin"],
+                  "description": "Stage of parentQuestId unlocked by this helper item."
+                },
                 "vendorNpcId": { "type": "integer", "minimum": 1 },
-                "vendorName": { "type": "string" }
+                "vendorName": { "type": "string" },
+                "objectId": { "type": "integer", "minimum": 1 },
+                "npcIds": {
+                  "type": "array",
+                  "items": { "type": "integer", "minimum": 1 }
+                }
               },
               "required": ["type", "itemId", "count"]
             },
