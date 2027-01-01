@@ -3561,12 +3561,15 @@ def compile_multi_zone_guides(
     if len(zone_quests) > 1 and all_qids:
         raw_single_mz: dict[int, list[int]] = defaultdict(list)
         raw_group_mz: dict[int, list[int]] = defaultdict(list)
+        raw_exclusive_mz: dict[int, list[int]] = defaultdict(list)
         for qid, ptype, tid in conn.execute("SELECT quest_id, prereq_type, target_quest_id FROM quest_prereqs"):
             if qid in all_qids:
                 if ptype == "single":
                     raw_single_mz[qid].append(tid)
                 elif ptype == "group":
                     raw_group_mz[qid].append(tid)
+                elif ptype == "exclusive":
+                    raw_exclusive_mz[qid].append(tid)
         for qid, qi in q_by_id.items():
             in_single = [p for p in raw_single_mz[qid] if p in all_qids]
             ext_single = [p for p in raw_single_mz[qid] if p not in all_qids]
@@ -3576,7 +3579,7 @@ def compile_multi_zone_guides(
             qi.prereq_group = in_group
             qi.external_prereq_single = ext_single if not in_single else []
             qi.external_prereq_group = ext_group
-            qi.exclusive_to = [p for p in qi.exclusive_to if p in all_qids]
+            qi.exclusive_to = [p for p in raw_exclusive_mz[qid] if p in all_qids]
         _recompute_chain_metrics(q_by_id)
 
     conn.close()

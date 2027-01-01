@@ -343,11 +343,31 @@ def split_quest_objectives(
 
 
 def _resolve_exclusions(quests: dict[int, Any]) -> dict[int, Any]:
-    """Deterministically drop mutually-exclusive quests so the event DAG is conflict-free.
+    """Deterministically drop symmetrically mutually-exclusive quests so the event DAG is conflict-free.
 
-    Matches the greedy router's behavior: if two quests in the zone are mutually exclusive,
-    keep the one with higher chain_xp (tie-break: lower quest_level, lower id).
+    In QuestieDB, `A.exclusiveTo` has two distinct semantics:
+      - Symmetric (`B in A.exclusiveTo` and `A in B.exclusiveTo`): true mutual exclusion
+        (e.g., alternate city/branch versions); keep the one with higher chain_xp
+        (tie-break: lower quest_level, lower id) and drop its symmetric peers (plus any
+        follow-up quests whose prerequisites become unsatisfiable as a result).
+      - Asymmetric (`B in A.exclusiveTo`, `A not in B.exclusiveTo`): one-way lockout
+        (accepting/completing B locks out A, e.g., breadcrumb 282 -> 287). Both quests
+        are completable when A is accepted before B, so keep both here and enforce the
+        ordering `Accept(A) -> Accept(B)` in the precedence DAG.
     """
+    sym_excl: dict[int, set[int]] = {}
+    for qid, q in quests.items():
+        peers = {
+            ex_id
+            for ex_id in getattr(q, "exclusive_to", ())
+            if ex_id in quests and ex_id != qid and qid in getattr(quests[ex_id], "exclusive_to", ())
+        }
+        if peers:
+            sym_excl[qid] = peers
+
+    if not sym_excl:
+        return quests
+
     excluded: set[int] = set()
     ordered = sorted(
         quests.values(),
@@ -356,11 +376,27 @@ def _resolve_exclusions(quests: dict[int, Any]) -> dict[int, Any]:
     for q in ordered:
         if q.id in excluded:
             continue
-        for ex_id in q.exclusive_to:
-            if ex_id in quests and ex_id != q.id:
-                excluded.add(ex_id)
+        for ex_id in sym_excl.get(q.id, ()):
+            excluded.add(ex_id)
+
     if not excluded:
         return quests
+
+    # Cascade exclusions to downstream quests whose in-zone prerequisites were dropped.
+    changed = True
+    while changed:
+        changed = False
+        for qid, q in quests.items():
+            if qid in excluded:
+                continue
+            pre_group = getattr(q, "prereq_group", ())
+            pre_single = getattr(q, "prereq_single", ())
+            if any(p in excluded for p in pre_group) or (
+                pre_single and all(p in excluded for p in pre_single)
+            ):
+                excluded.add(qid)
+                changed = True
+
     return {qid: q for qid, q in quests.items() if qid not in excluded}
 
 
@@ -714,6 +750,16 @@ def build_quest_graph(
             if target_acc != acc:
                 # We'll add this edge only if it doesn't create a cycle (checked below).
                 add_edge(acc, target_acc)
+
+        # Asymmetric one-way exclusiveTo lockout: accepting/completing ex_id makes qid
+        # unavailable, so Accept(qid) must precede Accept(ex_id).
+        for ex_id in getattr(q, "exclusive_to", ()):
+            if ex_id in active_quests and ex_id != qid:
+                target_acc = node_lookup.get((ex_id, "accept"))
+                if target_acc is None:
+                    target_acc = node_lookup.get((ex_id, "item_accept"))
+                if target_acc is not None and target_acc != acc:
+                    add_edge(acc, target_acc)
 
     # Break any rare data-driven cycles deterministically (shouldn't happen on clean QuestieDB,
     # but guards against malformed prereq/breadcrumb loops).
@@ -1191,6 +1237,16 @@ def build_multi_zone_graph(
             target_acc = node_lookup[(q.breadcrumb_for, "accept")]
             if target_acc != acc:
                 add_edge(acc, target_acc)
+
+        # Asymmetric one-way exclusiveTo lockout: accepting/completing ex_id makes qid
+        # unavailable, so Accept(qid) must precede Accept(ex_id).
+        for ex_id in getattr(q, "exclusive_to", ()):
+            if ex_id in active_quests and ex_id != qid:
+                target_acc = node_lookup.get((ex_id, "accept"))
+                if target_acc is None:
+                    target_acc = node_lookup.get((ex_id, "item_accept"))
+                if target_acc is not None and target_acc != acc:
+                    add_edge(acc, target_acc)
 
     _break_cycles_if_any(n, preds_mut, succs_mut)
 

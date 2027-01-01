@@ -207,6 +207,8 @@ class FixtureDB:
         faction: str = "Alliance",
         breadcrumb_for: int | None = None,
         prereq_single: list[int] | None = None,
+        prereq_group: list[int] | None = None,
+        exclusive_to: list[int] | None = None,
         objectives: list[tuple[str, int, str | None]] | None = None,
         required_classes: int = 0,
         required_skill_id: int | None = None,
@@ -242,6 +244,16 @@ class FixtureDB:
             self.conn.execute(
                 "INSERT INTO quest_prereqs (quest_id, prereq_type, target_quest_id) VALUES (?, 'single', ?)",
                 (quest_id, pid),
+            )
+        for pid in prereq_group or []:
+            self.conn.execute(
+                "INSERT INTO quest_prereqs (quest_id, prereq_type, target_quest_id) VALUES (?, 'group', ?)",
+                (quest_id, pid),
+            )
+        for eid in exclusive_to or []:
+            self.conn.execute(
+                "INSERT INTO quest_prereqs (quest_id, prereq_type, target_quest_id) VALUES (?, 'exclusive', ?)",
+                (quest_id, eid),
             )
         for idx, (otype, eid, text) in enumerate(objectives or [], start=1):
             self.conn.execute(
@@ -2060,6 +2072,190 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
         )
         self.assertIn("Do not die", guide["steps"][0].get("note", ""))
         self.assertTrue(guide["steps"][0].get("noteOnComplete"))
+
+    def test_asymmetric_exclusive_to_keeps_both_and_orders_accepts(self) -> None:
+        """One-way A.exclusiveTo = [B] keeps both quests and orders Accept(A) before Accept(B).
+
+        Regression test for Dun Morogh q=282 (Senir's Observations, exclusiveTo=[287]) vs
+        q=287 (Frostmane Hold, exclusiveTo=[]), where _resolve_exclusions previously
+        dropped q=287 even though q=287 had higher chain_xp and doing 282 -> 287 is valid.
+        """
+        import graph
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "asym_excl.sqlite")
+        # Hub 1 (breadcrumb starter), Hub 2 (main quest giver + breadcrumb turnin), Mob camp
+        db.add_npc(100, "Grelin Whitebeard", [(WESTFALL_MAP_ID, 0.25, 0.70)], friendly="A")
+        db.add_npc(101, "Senir Whitebeard", [(WESTFALL_MAP_ID, 0.47, 0.54)], friendly="A")
+        db.add_npc(200, "Frostmane Headhunter", [(WESTFALL_MAP_ID, 0.24, 0.52)], friendly=None)
+
+        # q=282: lower-level breadcrumb with asymmetric exclusiveTo=[287]
+        db.add_quest(
+            282, "Senir's Observations", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=335,
+            starters=[("npc", 100)], finishers=[("npc", 101)],
+            exclusive_to=[287],
+        )
+        # q=287: higher-level kill quest with no exclusiveTo
+        db.add_quest(
+            287, "Frostmane Hold", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=7, quest_level=9, xp=590,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+            objectives=[("creature", 200, "Kill Frostmane Headhunter")],
+        )
+        # q=291: follow-up requiring 287
+        db.add_quest(
+            291, "The Reports", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=7, quest_level=10, xp=420,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+            prereq_group=[287],
+        )
+        db.close()
+
+        conn = sqlite3.connect(str(db.path))
+        qs = compiler.load_zone_quests(conn, WESTFALL_MAP_ID, "Alliance", None, 1, 12)
+        conn.close()
+
+        g_single = graph.build_quest_graph(qs, WESTFALL_MAP_ID)
+        self.assertEqual(set(g_single.quests.keys()), {282, 287, 291})
+        acc_282 = g_single.node_lookup[(282, "accept")]
+        acc_287 = g_single.node_lookup[(287, "accept")]
+        self.assertIn(acc_282, g_single.preds[acc_287])
+
+        g_multi = graph.build_multi_zone_graph({WESTFALL_MAP_ID: qs})
+        self.assertEqual(set(g_multi.quests.keys()), {282, 287, 291})
+        self.assertIn(
+            g_multi.node_lookup[(282, "accept")],
+            g_multi.preds[g_multi.node_lookup[(287, "accept")]],
+        )
+
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=1,
+            max_level=12,
+            guide_id="asym_excl_test",
+            title="Asymmetric Exclusive Test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        task_pos: dict[tuple[str, int], int] = {}
+        for idx, step in enumerate(guide["steps"]):
+            for task in step["tasks"]:
+                qid = task.get("questId")
+                if qid is not None:
+                    task_pos[(task["type"], qid)] = idx
+
+        self.assertIn(("accept", 282), task_pos)
+        self.assertIn(("accept", 287), task_pos)
+        self.assertIn(("complete", 287), task_pos)
+        self.assertIn(("turnin", 287), task_pos)
+        self.assertIn(("accept", 291), task_pos)
+        self.assertLessEqual(task_pos[("accept", 282)], task_pos[("accept", 287)])
+
+    def test_symmetric_exclusive_to_drops_loser_and_cascades_unsatisfiable_followups(self) -> None:
+        """Symmetric mutual exclusion keeps higher chain_xp, drops peer, and cascades to dependent quests."""
+        import graph
+
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "sym_excl.sqlite")
+        db.add_npc(100, "Quest Giver", [(WESTFALL_MAP_ID, 0.50, 0.50)], friendly="A")
+
+        # Winning branch: q=1001 (600 xp) <-> q=1002 (300 xp)
+        db.add_quest(
+            1001, "Winning Branch", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=600,
+            starters=[("npc", 100)], finishers=[("npc", 100)],
+            exclusive_to=[1002],
+        )
+        db.add_quest(
+            1002, "Losing Branch", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=300,
+            starters=[("npc", 100)], finishers=[("npc", 100)],
+            exclusive_to=[1001],
+        )
+        # Follow-up exclusively requiring the losing branch -> must cascade-drop
+        db.add_quest(
+            1003, "Losing Followup", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=6, xp=200,
+            starters=[("npc", 100)], finishers=[("npc", 100)],
+            prereq_single=[1002],
+        )
+        # Shared OR-prereq follow-up satisfied by either 1001 or 1002 -> must be kept
+        db.add_quest(
+            1004, "Shared Followup", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=6, xp=250,
+            starters=[("npc", 100)], finishers=[("npc", 100)],
+            prereq_single=[1001, 1002],
+        )
+        db.close()
+
+        conn = sqlite3.connect(str(db.path))
+        qs = compiler.load_zone_quests(conn, WESTFALL_MAP_ID, "Alliance", None, 1, 10)
+        conn.close()
+
+        g = graph.build_quest_graph(qs, WESTFALL_MAP_ID)
+        self.assertEqual(set(g.quests.keys()), {1001, 1004})
+        self.assertIn(g.node_lookup[(1001, "turnin")], g.preds[g.node_lookup[(1004, "accept")]])
+
+    def test_multi_zone_restores_cross_zone_exclusive_to(self) -> None:
+        """Multi-zone compilation restores cross-zone exclusiveTo edges filtered out per-zone."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "mz_excl.sqlite")
+        db.add_npc(100, "Elwynn NPC", [(ELWYNN_MAP_ID, 0.42, 0.66)], friendly="A", area_id=12)
+        db.add_npc(101, "Westfall NPC", [(WESTFALL_MAP_ID, 0.56, 0.53)], friendly="A", area_id=40)
+
+        # Cross-zone symmetric exclusion: 2001 (Elwynn, 500 xp) <-> 2002 (Westfall, 200 xp)
+        db.add_quest(
+            2001, "Elwynn Variant", ui_map_id=ELWYNN_MAP_ID, zone_or_sort=12,
+            required_level=1, quest_level=5, xp=500,
+            starters=[("npc", 100)], finishers=[("npc", 100)],
+            exclusive_to=[2002],
+        )
+        db.add_quest(
+            2002, "Westfall Variant", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=5, xp=200,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+            exclusive_to=[2001],
+        )
+        # Anchor quest in Westfall so both maps stay non-empty
+        db.add_quest(
+            2003, "Westfall Anchor", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=6, xp=400,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+        )
+        db.close()
+
+        guides = compiler.compile_multi_zone_guides(
+            db_path=db.path,
+            map_ids=[ELWYNN_MAP_ID, WESTFALL_MAP_ID],
+            faction="Alliance",
+            race=None,
+            min_level=1,
+            max_level=10,
+            guide_id_prefix="mz_excl_test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            ils_iterations=20,
+        )
+        all_qids = {
+            t["questId"]
+            for g in guides
+            for s in g["steps"]
+            for t in s["tasks"]
+            if t.get("questId") is not None
+        }
+        self.assertIn(2001, all_qids)
+        self.assertNotIn(2002, all_qids)
+        self.assertIn(2003, all_qids)
 
 
 if __name__ == "__main__":
