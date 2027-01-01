@@ -673,7 +673,9 @@ def construct_initial_tour(
                 if has_timed:
                     u_slot = timed_slot[u]
                     if active_timed_slots:
-                        if u_slot in active_timed_slots and nd.kind in ("camp", "vendor", "turnin"):
+                        if u_slot in active_timed_slots and nd.kind in (
+                            "camp", "vendor", "turnin", "helper_item", "helper_turnin"
+                        ):
                             timed_bias -= 180.0
                         elif nd.hub_id != cur_hub:
                             timed_bias += 120.0
@@ -682,7 +684,7 @@ def construct_initial_tour(
                         timed_bias += 20.0
 
                 # Slight preference for turnins over accepts when tied
-                kind_bias = -2.0 if nd.kind == "turnin" else (0.0 if nd.kind == "vendor" else 1.0)
+                kind_bias = -2.0 if nd.kind == "turnin" else (0.0 if nd.kind in ("vendor", "helper_turnin") else 1.0)
                 score = t_cost + lvl_pen + timed_bias + kind_bias + u * 1e-6
 
             if score < best_score:

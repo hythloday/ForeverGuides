@@ -265,11 +265,13 @@ function ns.BuildDebugReport()
       local ok, reason = ns.EvalOnlyIf(task.onlyIf, task)
       local hdr = string.format("  [%d] %s", ti, tostring(task.type))
       if task.questId then hdr = hdr .. " | q=" .. tostring(task.questId) end
+      if task.parentQuestId then hdr = hdr .. " | parent=" .. tostring(task.parentQuestId) end
       if task.label then hdr = hdr .. " | \"" .. tostring(task.label) .. "\"" end
       if task.npcName then
         hdr = hdr .. " | npc=" .. tostring(task.npcName) .. (task.npcId and (" (" .. tostring(task.npcId) .. ")") or "")
       end
       if task.itemId then hdr = hdr .. " | item=" .. tostring(task.itemId) end
+      if task.repeatable then hdr = hdr .. " | REPEATABLE" end
       if task.optional then hdr = hdr .. " | OPTIONAL" end
       add(hdr)
 
@@ -292,6 +294,10 @@ function ns.BuildDebugReport()
           local readyQ = C_QuestLog and C_QuestLog.IsComplete and C_QuestLog.IsComplete(task.questId) or false
           evalParts[#evalParts + 1] = string.format("onQuest=%s flaggedComp=%s isComplete=%s",
             tostring(onQ), tostring(compQ), tostring(readyQ))
+          if task.repeatable then
+            local repDone = ns.repeatableTurnedIn and ns.repeatableTurnedIn[task.questId] == true or false
+            evalParts[#evalParts + 1] = "repTurnedIn=" .. tostring(repDone)
+          end
         end
         add("      eval: " .. table.concat(evalParts, " | "))
 

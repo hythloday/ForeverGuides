@@ -92,7 +92,7 @@ Both Steps and Tasks accept an optional `onlyIf` predicate. Every present clause
 | `questsNotCompleted` | No `questId` satisfies `C_QuestLog.IsQuestFlaggedCompleted(questId)`. |
 | `questsActive` | Every `questId` satisfies `C_QuestLog.IsOnQuest(questId)`. |
 | `minLevel` | `UnitLevel("player") >= minLevel`. |
-| `maxLevel` | `UnitLevel("player") <= maxLevel` (for `complete` / `turnin` tasks, bypassed if `C_QuestLog.IsOnQuest(questId)` is true so quests already in the player's log are still finished). |
+| `maxLevel` | `UnitLevel("player") <= maxLevel` (for `complete` / `turnin` tasks, or helper tasks with `parentQuestId`, bypassed if `C_QuestLog.IsOnQuest(questId or parentQuestId)` is true so quests already in the player's log are still finished). |
 | `skills` | Every `{ id?, name, minRank? }` entry is satisfied by the player's current profession/skill rank (`>= minRank or 1`), checked via `GetProfessions`/`GetProfessionInfo` or `GetNumSkillLines`/`GetSkillLineInfo`. |
 
 **Out-of-order safety rules:**
@@ -112,10 +112,10 @@ All checks use standard, non-restricted open-world APIs (no combat-state or "Sec
 | --- | --- | --- |
 | `accept` | `C_QuestLog.IsOnQuest(q)` or `C_QuestLog.IsQuestFlaggedCompleted(q)` | `QUEST_ACCEPTED`, `QUEST_LOG_UPDATE` |
 | `complete` | `C_QuestLog.IsQuestFlaggedCompleted(q)` or (if `objIndex` nil: `C_QuestLog.IsComplete(q)`) or (`C_QuestLog.GetQuestObjectives(q)[objIndex].finished == true`) | `QUEST_LOG_UPDATE`, `UNIT_QUEST_LOG_CHANGED` |
-| `turnin` | `C_QuestLog.IsQuestFlaggedCompleted(q)` | `QUEST_TURNED_IN`, `QUEST_LOG_UPDATE` |
+| `turnin` | `C_QuestLog.IsQuestFlaggedCompleted(q)` (or for `repeatable = true` helper subquests: turned in this session via `QUEST_TURNED_IN`, or `parentQuestId` already satisfied) | `QUEST_TURNED_IN`, `QUEST_LOG_UPDATE` |
 | `goto` | Player on `waypoint.mapId` and yard distance `<= waypoint.radius` | Throttled `OnUpdate` (~0.2s) |
 | `xp` | `UnitLevel("player") > level` or (`UnitLevel("player") == level` and `UnitXP("player") >= (xp or 0)`) | `PLAYER_XP_UPDATE`, `PLAYER_LEVEL_UP` |
-| `item` | `C_Item.GetItemCount(itemId) >= count` | `BAG_UPDATE_DELAYED` |
+| `item` | `C_Item.GetItemCount(itemId) >= count` (or owning `questId` / `parentQuestId` already completed or satisfied) | `BAG_UPDATE_DELAYED`, `QUEST_TURNED_IN` |
 | `home` | `GetBindLocation() == subzone` | `HEARTHSTONE_BOUND`, `PLAYER_ENTERING_WORLD` |
 | `hearth` | `C_Map.GetBestMapForUnit("player") == destMapId` (and if `subzone` set, `GetSubZoneText() == subzone` or `GetZoneText() == subzone`) | `ZONE_CHANGED_NEW_AREA`, `ZONE_CHANGED` |
 | `fp` | `UI_INFO_MESSAGE` matches new flight path while near `npcId` / `waypoint`, or manual check | `UI_INFO_MESSAGE`, `TAXIMAP_OPENED` |

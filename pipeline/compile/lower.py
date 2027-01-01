@@ -163,7 +163,10 @@ def lower_tour_to_guide(
         ah_tasks: list[dict[str, Any]] = []
         seen_ah: set[tuple[int, int]] = set()
         for q in sorted(quests.values(), key=lambda x: (x.quest_level, x.id)):
-            for ai in q.ah_items:
+            all_ah_entries = list(q.ah_items)
+            for h in getattr(q, "helper_quests", ()):
+                all_ah_entries.extend(h.ah_items)
+            for ai in all_ah_entries:
                 key = (q.id, ai["itemId"])
                 if key in seen_ah:
                     continue
@@ -175,6 +178,13 @@ def lower_tour_to_guide(
                     "label": f"Buy {ai['count']}x [{ai['itemName']}] from AH/craft (for [{q.name}])",
                     "optional": True,
                 }
+                if ai.get("helperQuestId"):
+                    t_ah["questId"] = ai["helperQuestId"]
+                    t_ah["parentQuestId"] = q.id
+                    if ai.get("parentStage") == "complete":
+                        t_ah["parentStage"] = "complete"
+                else:
+                    t_ah["questId"] = q.id
                 oi = make_only_if_fn(q, faction, skip_grey=skip_grey)
                 if oi:
                     t_ah["onlyIf"] = oi
@@ -312,18 +322,56 @@ def lower_tour_to_guide(
                         "type": "item",
                         "itemId": vi["itemId"],
                         "count": vi["count"],
+                        "questId": vi.get("helperQuestId") or q.id,
                         "vendorNpcId": vi["vendorNpcId"],
                         "vendorName": vi["vendorName"],
                         "label": f"Buy {vi['count']}x [{vi['itemName']}] from {vi['vendorName']}",
                         "waypoint": {"mapId": map_id, "x": vi["pos"][0], "y": vi["pos"][1]},
                     }
                     oi = make_only_if_fn(q, faction, skip_grey=skip_grey)
-                    if q.id in opt_chain_qids:
+                    if vi.get("helperQuestId"):
+                        vt["parentQuestId"] = q.id
+                        if vi.get("parentStage") == "complete":
+                            vt["parentStage"] = "complete"
+                        oi = add_quests_active(oi, q.id)
+                    elif q.id in opt_chain_qids:
                         oi = add_quests_active(oi, q.id)
                     if oi:
                         vt["onlyIf"] = oi
                     tasks.append(vt)
                     hub_pts.append(vi["pos"])
+
+                elif nd.kind == "helper_turnin" and nd.helper_quest is not None:
+                    h = nd.helper_quest
+                    ht: dict[str, Any] = {
+                        "type": "turnin",
+                        "questId": h.id,
+                        "parentQuestId": q.id,
+                        "label": (
+                            f"Turn in [{h.name}]"
+                            if h.finisher_type == "npc"
+                            else f"Interact with {h.finisher_name or h.name}"
+                        ),
+                        "waypoint": {"mapId": map_id, "x": h.finisher_pos[0], "y": h.finisher_pos[1]},
+                    }
+                    if h.repeatable:
+                        ht["repeatable"] = True
+                    if h.parent_stage == "complete":
+                        ht["parentStage"] = "complete"
+                    if h.finisher_type == "npc" and h.finisher_id:
+                        ht["npcId"] = h.finisher_id
+                        if h.finisher_name:
+                            ht["npcName"] = h.finisher_name
+                            hub_label = hub_label or h.finisher_name
+                    elif h.finisher_type == "object" and h.finisher_id:
+                        ht["objectId"] = h.finisher_id
+                        if h.finisher_name:
+                            ht["arrowLabel"] = f"Interact with {h.finisher_name}"
+                    oi = add_quests_active(make_only_if_fn(q, faction, skip_grey=skip_grey), q.id)
+                    if oi:
+                        ht["onlyIf"] = oi
+                    tasks.append(ht)
+                    hub_pts.append(h.finisher_pos)
 
             cx = round(sum(p[0] for p in hub_pts) / len(hub_pts), 4)
             cy = round(sum(p[1] for p in hub_pts) / len(hub_pts), 4)
@@ -433,14 +481,83 @@ def lower_tour_to_guide(
             steps.append(hub_step)
 
         else:
-            # --- Camp / Item-Accept Step (single or merged) ---
+            # --- Camp / Item-Accept / Helper Step (single or merged) ---
             comp: list[tuple[Any, bool, tuple[int, ...] | None]] = []
+            helper_nodes: list[Any] = []
             for u in slice_idxs:
                 nd = nodes[u]
-                comp.append((quests[nd.quest_id], nd.kind == "item_accept", nd.obj_indices))
+                if nd.kind in ("helper_item", "helper_turnin"):
+                    helper_nodes.append(nd)
+                else:
+                    comp.append((quests[nd.quest_id], nd.kind == "item_accept", nd.obj_indices))
 
-            wp = overlap_waypoint_fn(comp, map_id)
+            wp = overlap_waypoint_fn(comp, map_id) if comp else None
             tasks = []
+
+            # Emit helper tasks first so they display and resolve before the parent objective
+            for nd in helper_nodes:
+                q = quests[nd.quest_id]
+                h = nd.helper_quest
+                if nd.kind == "helper_item" and nd.helper_item is not None and h is not None:
+                    li = nd.helper_item
+                    twp: dict[str, Any] = {"mapId": map_id, "x": li["pos"][0], "y": li["pos"][1]}
+                    if li.get("spots"):
+                        twp["spots"] = [[s[0], s[1]] for s in li["spots"]]
+                    if wp is None:
+                        wp = dict(twp)
+                    hi_task: dict[str, Any] = {
+                        "type": "item",
+                        "itemId": li["itemId"],
+                        "count": li["count"],
+                        "questId": h.id,
+                        "parentQuestId": q.id,
+                        "label": li["label"],
+                        "waypoint": twp,
+                    }
+                    if h.parent_stage == "complete":
+                        hi_task["parentStage"] = "complete"
+                    if li.get("arrowLabel") and li["arrowLabel"] != li["label"]:
+                        hi_task["arrowLabel"] = li["arrowLabel"]
+                    if li.get("objectId"):
+                        hi_task["objectId"] = li["objectId"]
+                    if li.get("npcIds"):
+                        hi_task["npcIds"] = li["npcIds"]
+                    oi = add_quests_active(make_only_if_fn(q, faction, skip_grey=skip_grey), q.id)
+                    if oi:
+                        hi_task["onlyIf"] = oi
+                    tasks.append(hi_task)
+                elif nd.kind == "helper_turnin" and h is not None:
+                    twp = {"mapId": map_id, "x": h.finisher_pos[0], "y": h.finisher_pos[1]}
+                    if wp is None:
+                        wp = dict(twp)
+                    ht_task: dict[str, Any] = {
+                        "type": "turnin",
+                        "questId": h.id,
+                        "parentQuestId": q.id,
+                        "label": (
+                            f"Turn in [{h.name}]"
+                            if h.finisher_type == "npc"
+                            else f"Interact with {h.finisher_name or h.name}"
+                        ),
+                        "waypoint": twp,
+                    }
+                    if h.repeatable:
+                        ht_task["repeatable"] = True
+                    if h.parent_stage == "complete":
+                        ht_task["parentStage"] = "complete"
+                    if h.finisher_type == "npc" and h.finisher_id:
+                        ht_task["npcId"] = h.finisher_id
+                        if h.finisher_name:
+                            ht_task["npcName"] = h.finisher_name
+                    elif h.finisher_type == "object" and h.finisher_id:
+                        ht_task["objectId"] = h.finisher_id
+                        if h.finisher_name:
+                            ht_task["arrowLabel"] = f"Interact with {h.finisher_name}"
+                    oi = add_quests_active(make_only_if_fn(q, faction, skip_grey=skip_grey), q.id)
+                    if oi:
+                        ht_task["onlyIf"] = oi
+                    tasks.append(ht_task)
+
             for q, is_ia, obj_indices in sorted(comp, key=lambda x: (x[0].quest_level, x[0].id, x[2] or ())):
                 if is_ia:
                     item_label = (
@@ -547,8 +664,18 @@ def lower_tour_to_guide(
             if len(comp) > 1:
                 merged_step_count += 1
                 step_title = f"{comp[0][0].name} (+{len(comp) - 1} merged)"
-            else:
+            elif len(comp) == 1:
                 step_title = comp[0][0].name
+            elif helper_nodes:
+                h0 = helper_nodes[0]
+                if h0.kind == "helper_item" and h0.helper_item is not None:
+                    step_title = h0.helper_item.get("arrowLabel") or h0.helper_item.get("label") or h0.helper_quest.name
+                elif h0.helper_quest is not None:
+                    step_title = h0.helper_quest.name
+                else:
+                    step_title = quests[h0.quest_id].name
+            else:
+                step_title = "Quest Objective"
 
             step_dict: dict[str, Any] = {
                 "id": next_step_id(),

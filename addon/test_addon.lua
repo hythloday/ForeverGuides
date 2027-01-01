@@ -1488,31 +1488,38 @@ do
   assert(foundBoarBearStep, "Expected merged 317+384 step in Dun Morogh guide")
 
   -- 28. Step transition chat notes (`noteOnComplete`) + Debug report note output + Dun Morogh split notes
-  local foundCoalbeardNote = false
-  local foundStoneanvilNote = false
-  local foundSunhammerStep = false
-  for _, st in ipairs(dmGuide.steps) do
+  local splitStepsByQuest = {}
+  for si, st in ipairs(dmGuide.steps) do
     for _, tk in ipairs(st.tasks) do
-      if tk.type == "complete" and tk.questId == 99162 then
-        if tk.objIndex == 3 then
-          assert(st.note and st.note:find("Treacherous Cold", 1, true) and st.note:find("1/3", 1, true),
-            "Expected deferred split note on Coalbeard's Rifle step, got " .. tostring(st.note))
-          assert(st.noteOnComplete == true, "Expected noteOnComplete=true on Coalbeard's Rifle step")
-          foundCoalbeardNote = true
-        elseif tk.objIndex == 1 then
-          assert(st.note and st.note:find("Treacherous Cold", 1, true) and st.note:find("2/3", 1, true),
-            "Expected deferred split note on Stoneanvil's Rifle step, got " .. tostring(st.note))
-          assert(st.noteOnComplete == true, "Expected noteOnComplete=true on Stoneanvil's Rifle step")
-          foundStoneanvilNote = true
-        elseif tk.objIndex == 2 then
-          assert(not st.note or not st.note:find("Treacherous Cold", 1, true),
-            "Final Sunhammer's Rifle step should not carry a deferral note, got " .. tostring(st.note))
-          foundSunhammerStep = true
+      if tk.type == "complete" and tk.questId and tk.objIndex then
+        local qlist = splitStepsByQuest[tk.questId]
+        if not qlist then
+          qlist = {}
+          splitStepsByQuest[tk.questId] = qlist
+        end
+        if qlist[#qlist] ~= si then
+          qlist[#qlist + 1] = si
         end
       end
     end
   end
-  assert(foundCoalbeardNote and foundStoneanvilNote and foundSunhammerStep,
+  local deferredSplitCount = 0
+  for _, sidxs in pairs(splitStepsByQuest) do
+    if #sidxs >= 2 then
+      for p = 1, #sidxs - 1 do
+        local st = dmGuide.steps[sidxs[p]]
+        local gap = sidxs[p + 1] - sidxs[p]
+        if gap > 3 then
+          assert(st.note and st.note:find("collected later on the route", 1, true),
+            "Expected deferred split note on step " .. tostring(st.id) .. " (gap=" .. tostring(gap) .. "), got " .. tostring(st.note))
+          assert(st.noteOnComplete == true, "Expected noteOnComplete=true on deferred split step " .. tostring(st.id))
+          deferredSplitCount = deferredSplitCount + 1
+        end
+      end
+    end
+  end
+  assert(deferredSplitCount >= 1, "Expected at least one deferred split note in Dun Morogh guide")
+  assert(splitStepsByQuest[99162] and #splitStepsByQuest[99162] == 3,
     "Expected all 3 split steps for Treacherous Cold (99162) in Dun Morogh guide")
 
   -- Pure transition note engine behavior
@@ -1618,6 +1625,200 @@ do
   assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[1]) == nil)
   assert(ns.ConsumeStepTransitionNote(dmGuide, dmGuide.steps[1]) == nil,
     "Switching guides must not emit previous guide's step note")
+end
+
+-- ---------------------------------------------------------------------------
+-- 13. Repeatable parent_quest helpers (Bitter Rivals / Thunder Ale + pre-camp summon)
+-- ---------------------------------------------------------------------------
+do
+  local helperGuide = {
+    schemaVersion = 1,
+    id = "test_parent_helpers",
+    title = "Parent Helpers Test",
+    faction = "Alliance",
+    minLevel = 1,
+    maxLevel = 20,
+    meta = { gameBuild = "1.60.1", compiledAt = "2027-01-01T00:00:00Z" },
+    steps = {
+      {
+        id = "s001",
+        title = "Hub: Kharanos",
+        waypoint = { mapId = 1426, x = 0.4701, y = 0.5215 },
+        tasks = {
+          {
+            type = "item",
+            itemId = 2686,
+            count = 1,
+            questId = 308,
+            parentQuestId = 310,
+            vendorNpcId = 1247,
+            vendorName = "Innkeeper Belm",
+            label = "Buy 1x [Thunder Ale] from Innkeeper Belm",
+            waypoint = { mapId = 1426, x = 0.4738, y = 0.5252 },
+            onlyIf = { maxLevel = 13, questsActive = { 310 } },
+          },
+          {
+            type = "turnin",
+            questId = 308,
+            parentQuestId = 310,
+            repeatable = true,
+            npcId = 1373,
+            npcName = "Jarven Thunderbrew",
+            label = "Turn in [Distracting Jarven]",
+            waypoint = { mapId = 1426, x = 0.4765, y = 0.5266 },
+            onlyIf = { maxLevel = 13, questsActive = { 310 } },
+          },
+          {
+            type = "turnin",
+            questId = 310,
+            objectId = 270,
+            arrowLabel = "Interact with Unguarded Thunder Ale Barrel",
+            label = "Turn in [Bitter Rivals]",
+            waypoint = { mapId = 1426, x = 0.4772, y = 0.5270 },
+            onlyIf = { maxLevel = 13 },
+          },
+          {
+            type = "turnin",
+            questId = 412,
+            npcId = 1269,
+            npcName = "Razzle Sprysprocket",
+            label = "Turn in [Operation Recombobulation]",
+            waypoint = { mapId = 1426, x = 0.4585, y = 0.4937 },
+            onlyIf = { maxLevel = 16 },
+          },
+        },
+      },
+      {
+        id = "s002",
+        title = "Bride of the Embalmer",
+        waypoint = { mapId = 1431, x = 0.2882, y = 0.3091 },
+        tasks = {
+          {
+            type = "turnin",
+            questId = 254,
+            parentQuestId = 253,
+            parentStage = "complete",
+            repeatable = true,
+            objectId = 51708,
+            arrowLabel = "Interact with Eliza's Grave Dirt",
+            label = "Interact with Eliza's Grave Dirt",
+            waypoint = { mapId = 1431, x = 0.2887, y = 0.3075 },
+            onlyIf = { maxLevel = 38, questsActive = { 253 } },
+          },
+          {
+            type = "complete",
+            questId = 253,
+            label = "Collect The Embalmer's Heart",
+            arrowLabel = "Kill Eliza",
+            waypoint = { mapId = 1431, x = 0.2882, y = 0.3091 },
+            onlyIf = { maxLevel = 38 },
+          },
+        },
+      },
+    },
+  }
+  ns.RegisterGuide(helperGuide)
+  ForeverGuideCharDB.activeGuideId = helperGuide.id
+  ForeverGuideCharDB.manualDone = {}
+  ns.ClearRecentlyCompletedQuests()
+  ns.ClearRepeatableTurnedIn()
+
+  -- Stand right next to the Barrel (9 yd) in the basement, with 0 Thunder Ale
+  state.level = 9
+  state.mapId = 1426
+  state.x, state.y = 0.4777, 0.5244
+  state.active = { [310] = true, [412] = true }
+  state.complete = { [310] = true, [412] = true }
+  state.completed = {}
+  state.items = { [2686] = 0 }
+
+  -- 1. Must point upstairs to Innkeeper Belm first despite Barrel (9 yd) and Jarven (10 yd) being closer
+  local tgt1 = ns.ResolveArrowTarget(helperGuide, helperGuide.steps[1])
+  assert(tgt1 and tgt1.label == "Buy from Innkeeper Belm",
+    "Expected arrow to point to Innkeeper Belm first, got: " .. tostring(tgt1 and tgt1.label))
+
+  -- AutoAccept must NOT select repeatable q=308 from gossip available quests before buying Thunder Ale
+  local selectedAvail = nil
+  C_GossipInfo.GetActiveQuests = function() return {} end
+  C_GossipInfo.GetAvailableQuests = function()
+    return { { questID = 308, title = "Distracting Jarven" } }
+  end
+  C_GossipInfo.SelectAvailableQuest = function(qid) selectedAvail = qid end
+  assert(ns.HandleGossipShow() == false and selectedAvail == nil,
+    "Must not auto-select repeatable q=308 while Thunder Ale is still 0/1")
+
+  -- 2. Buy 1x Thunder Ale -> arrow switches to Jarven Thunderbrew (not Barrel), and gossip auto-selects q=308
+  state.items[2686] = 1
+  local tgt2 = ns.ResolveArrowTarget(helperGuide, helperGuide.steps[1])
+  assert(tgt2 and tgt2.label == "Turn in to Jarven Thunderbrew",
+    "Expected arrow to switch to Jarven Thunderbrew after buying Thunder Ale, got: " .. tostring(tgt2 and tgt2.label))
+  assert(ns.HandleGossipShow() == true and selectedAvail == 308,
+    "Expected gossip to auto-select repeatable q=308 once Thunder Ale is in bags")
+
+  -- 3. Turn in q=308 (consumes Thunder Ale -> 0; repeatable stays unflagged; ResetAutoAcceptSession runs)
+  ns.HandleQuestTurnedIn(308)
+  state.items[2686] = 0
+  ns.ResetAutoAcceptSession()
+  local doneBuy = ns.EvalTask(helperGuide.id, helperGuide.steps[1], 1, helperGuide.steps[1].tasks[1])
+  local doneJarven = ns.EvalTask(helperGuide.id, helperGuide.steps[1], 2, helperGuide.steps[1].tasks[2])
+  assert(doneBuy == true, "Buy Thunder Ale must stay complete after turning in q=308")
+  assert(doneJarven == true, "Distracting Jarven must stay complete after turning in q=308")
+  local tgt3 = ns.ResolveArrowTarget(helperGuide, helperGuide.steps[1])
+  assert(tgt3 and tgt3.label == "Interact with Unguarded Thunder Ale Barrel",
+    "Expected arrow to switch to Unguarded Thunder Ale Barrel after distracting Jarven, got: " .. tostring(tgt3 and tgt3.label))
+
+  -- 4. Turn in Bitter Rivals + Razzle, then simulate /reload (ClearRepeatableTurnedIn)
+  state.completed[310] = true
+  state.active[310] = nil
+  state.completed[412] = true
+  state.active[412] = nil
+  ns.ClearRepeatableTurnedIn()
+  assert(ns.IsStepComplete(helperGuide.id, helperGuide.steps[1]) == true,
+    "Step 1 must remain complete after turning in Bitter Rivals and reloading")
+
+  -- 5. Over-level character (Lvl 15 > maxLevel 13) with q=310 still in quest log keeps helper tasks active
+  state.level = 15
+  state.completed[310] = nil
+  state.active[310] = true
+  local okBuy = ns.EvalOnlyIf(helperGuide.steps[1].tasks[1].onlyIf, helperGuide.steps[1].tasks[1])
+  local okJarven = ns.EvalOnlyIf(helperGuide.steps[1].tasks[2].onlyIf, helperGuide.steps[1].tasks[2])
+  assert(okBuy == true and okJarven == true,
+    "Over-level player with parent quest 310 in log must keep helper tasks active")
+
+  -- 6. Pre-camp summon helper (parentStage = 'complete'): points to grave first, auto-completes if parent completes
+  local prevIsComplete = C_QuestLog.IsComplete
+  C_QuestLog.IsComplete = function(q) return state.complete[q] == true end
+  state.level = 25
+  state.completed[310] = true
+  state.active[310] = nil
+  state.active[253] = true
+  state.complete[253] = false
+  state.mapId = 1431
+  state.x, state.y = 0.2882, 0.3091
+  local tgtGrave = ns.ResolveArrowTarget(helperGuide, helperGuide.steps[2])
+  assert(tgtGrave and tgtGrave.label == "Interact with Eliza's Grave Dirt",
+    "Expected pre-camp summon helper before Kill Eliza, got: " .. tostring(tgtGrave and tgtGrave.label))
+  -- If another player spawned Eliza and player finishes q=253 directly, helper q=254 auto-satisfies
+  state.complete[253] = true
+  assert(ns.IsStepComplete(helperGuide.id, helperGuide.steps[2]) == true,
+    "Pre-camp summon helper must auto-satisfy when parent quest becomes complete")
+  C_QuestLog.IsComplete = prevIsComplete
+
+  -- 7. Compiled Dun Morogh guide includes Buy Thunder Ale & Turn in Distracting Jarven before Bitter Rivals
+  local dmGuideRef = assert(ns.guides["alliance_gnome_warlock_01_15_p1_dun_morogh"])
+  local foundBuyAle, foundJarven = false, false
+  for _, st in ipairs(dmGuideRef.steps) do
+    for _, tk in ipairs(st.tasks) do
+      if tk.type == "item" and tk.itemId == 2686 and tk.parentQuestId == 310 then
+        foundBuyAle = true
+      elseif tk.type == "turnin" and tk.questId == 308 and tk.parentQuestId == 310 and tk.repeatable then
+        foundJarven = true
+      end
+    end
+  end
+  assert(foundBuyAle, "Compiled Dun Morogh guide must include Buy Thunder Ale helper task for q=310")
+  assert(foundJarven, "Compiled Dun Morogh guide must include Turn in Distracting Jarven helper task for q=310")
+  ns.ClearRepeatableTurnedIn()
 end
 
 print("ALL ADDON ENGINE, AUTO-ACCEPT, DEBUG & COMPILED GUIDE TESTS PASSED (" .. #guideFiles .. " guides verified)")

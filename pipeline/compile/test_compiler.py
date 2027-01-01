@@ -192,6 +192,23 @@ class FixtureDB:
                 (npc_id, area_id, map_id, x, y),
             )
 
+    def add_object(
+        self,
+        object_id: int,
+        name: str,
+        spawns: list[tuple[int, float, float]],
+        area_id: int = 40,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO objects (id, name, zone_id, ui_map_id) VALUES (?, ?, ?, ?)",
+            (object_id, name, area_id, spawns[0][0] if spawns else None),
+        )
+        for map_id, x, y in spawns:
+            self.conn.execute(
+                "INSERT INTO object_spawns (object_id, area_id, ui_map_id, x, y) VALUES (?, ?, ?, ?, ?)",
+                (object_id, area_id, map_id, x, y),
+            )
+
     def add_quest(
         self,
         quest_id: int,
@@ -201,7 +218,7 @@ class FixtureDB:
         zone_or_sort: int,
         required_level: int,
         quest_level: int,
-        xp: int,
+        xp: int | None,
         starters: list[tuple[str, int]],
         finishers: list[tuple[str, int]],
         faction: str = "Alliance",
@@ -214,20 +231,23 @@ class FixtureDB:
         required_skill_id: int | None = None,
         required_skill_value: int | None = None,
         quest_flags: int = 0,
+        special_flags: int = 0,
+        parent_quest: int | None = None,
         objectives_text_json: str | None = None,
     ) -> None:
         self.conn.execute(
             """
             INSERT INTO quests (
                 id, name, required_level, quest_level, required_races, required_classes,
-                faction, zone_or_sort, ui_map_id, quest_flags, special_flags, breadcrumb_for_quest_id, xp,
+                faction, zone_or_sort, ui_map_id, quest_flags, special_flags, parent_quest,
+                breadcrumb_for_quest_id, xp,
                 required_skill_id, required_skill_value, objectives_text_json
-            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 quest_id, name, required_level, quest_level, required_classes, faction, zone_or_sort,
-                ui_map_id, quest_flags, breadcrumb_for, xp, required_skill_id, required_skill_value,
-                objectives_text_json,
+                ui_map_id, quest_flags, special_flags, parent_quest, breadcrumb_for, xp,
+                required_skill_id, required_skill_value, objectives_text_json,
             ),
         )
         for stype, eid in starters:
@@ -2256,6 +2276,195 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
         self.assertIn(2001, all_qids)
         self.assertNotIn(2002, all_qids)
         self.assertIn(2003, all_qids)
+
+    def test_parent_quest_vendor_helper_distracting_jarven(self) -> None:
+        """Repeatable parent_quest helper (Distracting Jarven -> Bitter Rivals) emits vendor buy + repeatable turn-in and filters decoy barrel quest."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "bitter_rivals.sqlite")
+        # Brewnall Village quest giver (far west) + Kharanos Inn (Belm, Jarven, Barrels)
+        db.add_npc(1375, "Marleth Barleybrew", [(WESTFALL_MAP_ID, 0.3019, 0.4553)], friendly="A", npc_flags=2)
+        db.add_npc(1247, "Innkeeper Belm", [(WESTFALL_MAP_ID, 0.4738, 0.5252)], friendly="A", npc_flags=135)
+        db.add_npc(1373, "Jarven Thunderbrew", [(WESTFALL_MAP_ID, 0.4765, 0.5266)], friendly="A", npc_flags=2)
+        db.add_object(269, "Guarded Thunder Ale Barrel", [(WESTFALL_MAP_ID, 0.4772, 0.5270)])
+        db.add_object(270, "Unguarded Thunder Ale Barrel", [(WESTFALL_MAP_ID, 0.4772, 0.5270)])
+
+        db.conn.execute("INSERT INTO items (id, name) VALUES (2686, 'Thunder Ale')")
+        # Mirror QuestieDB overlap where vendor is in both item_drops and item_vendors
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (2686, 'npc', 1247)")
+        db.conn.execute("INSERT INTO item_vendors (item_id, npc_id) VALUES (2686, 1247)")
+
+        # Parent quest: Bitter Rivals (delivery, 0 objectives)
+        db.add_quest(
+            310, "Bitter Rivals", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=2, quest_level=6, xp=135,
+            starters=[("npc", 1375)], finishers=[("object", 270)],
+        )
+        # Repeatable helper: Distracting Jarven (needs Thunder Ale)
+        db.add_quest(
+            308, "Distracting Jarven", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=7, xp=None,
+            starters=[("npc", 1373)], finishers=[("npc", 1373)],
+            objectives=[("item", 2686, None)],
+            special_flags=1, parent_quest=310,
+        )
+        # Decoy empty-objective helper: Guarded Thunderbrew Barrel
+        db.add_quest(
+            403, "Guarded Thunderbrew Barrel", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=1, xp=None,
+            starters=[("object", 269)], finishers=[("object", 269)],
+            special_flags=1, parent_quest=310,
+        )
+        # Follow-up quest: Return to Marleth
+        db.add_quest(
+            311, "Return to Marleth", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=2, quest_level=7, xp=630,
+            starters=[("object", 270)], finishers=[("npc", 1375)],
+            prereq_single=[310],
+        )
+        db.conn.commit()
+
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=1,
+            max_level=10,
+            guide_id="bitter_rivals_test",
+            title="Bitter Rivals Test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        all_tasks = [t for s in guide["steps"] for t in s["tasks"]]
+        # Decoy q=403 must be filtered out
+        self.assertFalse(any(t.get("questId") == 403 for t in all_tasks), "Decoy q=403 must be excluded")
+
+        # Locate Kharanos step containing Bitter Rivals turnin
+        turnin_step = next(
+            s for s in guide["steps"]
+            if any(t["type"] == "turnin" and t.get("questId") == 310 for t in s["tasks"])
+        )
+        tlist = turnin_step["tasks"]
+        buy_idx = next(i for i, t in enumerate(tlist) if t["type"] == "item" and t.get("itemId") == 2686)
+        jarven_idx = next(i for i, t in enumerate(tlist) if t["type"] == "turnin" and t.get("questId") == 308)
+        barrel_idx = next(i for i, t in enumerate(tlist) if t["type"] == "turnin" and t.get("questId") == 310)
+        self.assertLess(buy_idx, jarven_idx)
+        self.assertLess(jarven_idx, barrel_idx)
+
+        buy_t = tlist[buy_idx]
+        self.assertEqual(buy_t["vendorNpcId"], 1247)
+        self.assertEqual(buy_t["questId"], 308)
+        self.assertEqual(buy_t["parentQuestId"], 310)
+        self.assertEqual(buy_t.get("onlyIf", {}).get("questsActive"), [310])
+
+        jarven_t = tlist[jarven_idx]
+        self.assertEqual(jarven_t["npcId"], 1373)
+        self.assertEqual(jarven_t["parentQuestId"], 310)
+        self.assertTrue(jarven_t.get("repeatable"))
+        self.assertEqual(jarven_t.get("onlyIf", {}).get("questsActive"), [310])
+
+        # Verify Lua emission includes new fields cleanly
+        import emitter
+        lua_src = emitter.emit_lua(guide)
+        self.assertIn("parentQuestId = 310,", lua_src)
+        self.assertIn("repeatable = true,", lua_src)
+        db.conn.close()
+
+    def test_parent_quest_pre_camp_object_helpers(self) -> None:
+        """Pre-camp repeatable helpers (lootable object item + trigger object) order before parent combat and merge nearby triggers."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "pre_camp_helpers.sqlite")
+        # Tirisfal-style: Gunther on island next to Crate of Candles; Lillith + Dinner Table on mainland
+        db.add_npc(1497, "Gunther Arcanus", [(WESTFALL_MAP_ID, 0.6820, 0.4192)], friendly="A", npc_flags=2)
+        db.add_npc(1946, "Lillith Nefara", [(WESTFALL_MAP_ID, 0.6667, 0.4497)], friendly=None, npc_flags=0)
+        db.add_object(1586, "Crate of Candles", [(WESTFALL_MAP_ID, 0.6816, 0.4202)])
+        db.add_object(1557, "Lillith's Dinner Table", [(WESTFALL_MAP_ID, 0.6664, 0.4488)])
+        db.conn.execute("INSERT INTO items (id, name) VALUES (3080, 'Candle of Beckoning')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (3080, 'object', 1586)")
+
+        db.add_quest(
+            409, "Proving Allegiance", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=4, quest_level=8, xp=680,
+            starters=[("npc", 1497)], finishers=[("npc", 1497)],
+            objectives=[("creature", 1946, None)],
+        )
+        db.add_quest(
+            410, "The Dormant Shade", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=4, quest_level=8, xp=None,
+            starters=[("object", 1557)], finishers=[("object", 1557)],
+            objectives=[("item", 3080, None)],
+            special_flags=1, parent_quest=409,
+        )
+        # Redundant empty-obj sibling crate quest (covered by q=410's item drop)
+        db.add_quest(
+            431, "Candles of Beckoning", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=4, quest_level=8, xp=None,
+            starters=[("object", 1586)], finishers=[("object", 1586)],
+            special_flags=1, parent_quest=409,
+        )
+
+        # Duskwood-style: single empty-objective summon trigger (Eliza's Grave Dirt -> Kill Eliza)
+        db.add_npc(263, "Lord Ello Ebonlocke", [(WESTFALL_MAP_ID, 0.7200, 0.4600)], friendly="A", npc_flags=2)
+        db.add_npc(314, "Eliza", [(WESTFALL_MAP_ID, 0.2882, 0.3091)], friendly=None, npc_flags=0)
+        db.add_object(51708, "Eliza's Grave Dirt", [(WESTFALL_MAP_ID, 0.2887, 0.3075)])
+        db.add_quest(
+            253, "Bride of the Embalmer", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=5, quest_level=8, xp=900,
+            starters=[("npc", 263)], finishers=[("npc", 263)],
+            objectives=[("creature", 314, None)],
+        )
+        db.add_quest(
+            254, "Digging Through the Dirt", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=5, quest_level=8, xp=None,
+            starters=[("object", 51708)], finishers=[("object", 51708)],
+            special_flags=1, parent_quest=253,
+        )
+        db.conn.commit()
+
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=1,
+            max_level=10,
+            guide_id="pre_camp_helpers_test",
+            title="Pre-Camp Helpers Test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        flat = [(si, ti, t) for si, s in enumerate(guide["steps"]) for ti, t in enumerate(s["tasks"])]
+        self.assertFalse(any(t.get("questId") == 431 for _, _, t in flat), "Redundant q=431 must be excluded")
+
+        # Candle loot precedes Dinner Table trigger which shares step with Kill Lillith
+        candle_pos = next((si, ti) for si, ti, t in flat if t["type"] == "item" and t.get("itemId") == 3080)
+        table_pos = next((si, ti) for si, ti, t in flat if t["type"] == "turnin" and t.get("questId") == 410)
+        lillith_pos = next((si, ti) for si, ti, t in flat if t["type"] == "complete" and t.get("questId") == 409)
+        self.assertLess(candle_pos, table_pos)
+        self.assertEqual(table_pos[0], lillith_pos[0], "Lillith's Dinner Table should merge into Lillith camp step")
+        self.assertLess(table_pos[1], lillith_pos[1])
+
+        candle_t = guide["steps"][candle_pos[0]]["tasks"][candle_pos[1]]
+        self.assertEqual(candle_t["parentQuestId"], 409)
+        self.assertEqual(candle_t["parentStage"], "complete")
+        self.assertEqual(candle_t["objectId"], 1586)
+
+        # Eliza's Grave Dirt trigger merges into Eliza camp step right before Kill Eliza
+        grave_pos = next((si, ti) for si, ti, t in flat if t["type"] == "turnin" and t.get("questId") == 254)
+        eliza_pos = next((si, ti) for si, ti, t in flat if t["type"] == "complete" and t.get("questId") == 253)
+        self.assertEqual(grave_pos[0], eliza_pos[0], "Eliza's Grave Dirt should merge into Eliza camp step")
+        self.assertLess(grave_pos[1], eliza_pos[1])
+        grave_t = guide["steps"][grave_pos[0]]["tasks"][grave_pos[1]]
+        self.assertEqual(grave_t["parentQuestId"], 253)
+        self.assertEqual(grave_t["parentStage"], "complete")
+        self.assertTrue(grave_t.get("repeatable"))
+        db.conn.close()
 
 
 if __name__ == "__main__":

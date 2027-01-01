@@ -68,6 +68,7 @@ function ns.DistanceYards(mapId, x1, y1, x2, y2)
 end
 
 ns.recentlyCompletedQuests = ns.recentlyCompletedQuests or {}
+ns.repeatableTurnedIn = ns.repeatableTurnedIn or {}
 ns.assumedCompletedQuestId = nil
 
 function ns.MarkQuestCompleted(questId)
@@ -78,6 +79,44 @@ end
 
 function ns.ClearRecentlyCompletedQuests()
   ns.recentlyCompletedQuests = {}
+end
+
+function ns.MarkRepeatableQuestTurnedIn(questId)
+  if questId and questId > 0 then
+    ns.repeatableTurnedIn[questId] = true
+  end
+end
+
+function ns.ClearRepeatableTurnedIn()
+  ns.repeatableTurnedIn = {}
+end
+
+local function isParentQuestSatisfied(task)
+  local pq = task and task.parentQuestId
+  if not pq then return false end
+  if ns.IsQuestCompleted(pq) then
+    return true
+  end
+  if task.parentStage == "complete"
+    and C_QuestLog and C_QuestLog.IsOnQuest and C_QuestLog.IsOnQuest(pq) then
+    if C_QuestLog.IsComplete and C_QuestLog.IsComplete(pq) then
+      return true
+    end
+    if C_QuestLog.GetQuestObjectives then
+      local objs = C_QuestLog.GetQuestObjectives(pq)
+      if objs and #objs > 0 then
+        local allDone = true
+        for i = 1, #objs do
+          if not objs[i].finished then
+            allDone = false
+            break
+          end
+        end
+        if allDone then return true end
+      end
+    end
+  end
+  return false
 end
 
 function ns.IsQuestCompleted(questId)
@@ -123,10 +162,12 @@ function ns.EvalOnlyIf(cond, task)
   end
   local keptInLog = false
   if cond.maxLevel and ctx.level > cond.maxLevel then
-    local keepInLog = task
-      and (task.type == "complete" or task.type == "turnin")
-      and task.questId
-      and C_QuestLog.IsOnQuest(task.questId)
+    local keepInLog = task and (
+      ((task.type == "complete" or task.type == "turnin")
+        and task.questId
+        and C_QuestLog.IsOnQuest(task.questId))
+      or (task.parentQuestId and C_QuestLog.IsOnQuest(task.parentQuestId))
+    )
     if not keepInLog then
       return false, string.format("level %d > maxLevel %d", ctx.level, cond.maxLevel)
     end
@@ -281,7 +322,9 @@ function ns.EvalTask(guideId, step, taskIdx, task)
     return false, nil, false
 
   elseif t == "turnin" then
-    if ns.IsQuestCompleted(task.questId) then
+    if ns.IsQuestCompleted(task.questId)
+      or (task.repeatable and ns.repeatableTurnedIn and ns.repeatableTurnedIn[task.questId])
+      or isParentQuestSatisfied(task) then
       return true, nil, false
     end
     return false, nil, false
@@ -344,6 +387,11 @@ function ns.EvalTask(guideId, step, taskIdx, task)
     return false, string.format("Lvl %d", lvl), false
 
   elseif t == "item" then
+    if isParentQuestSatisfied(task)
+      or (task.questId and (ns.IsQuestCompleted(task.questId)
+        or (ns.repeatableTurnedIn and ns.repeatableTurnedIn[task.questId]))) then
+      return true, nil, false
+    end
     local have = (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(task.itemId)) or 0
     local need = task.count or 1
     if have >= need then
@@ -1002,6 +1050,38 @@ local function resolveCompleteTaskWaypoint(task, pm, px, py, trace)
   return bestWp, label
 end
 
+-- Filter out tasks that depend on another incomplete task in the same step:
+--   1. A `turnin` for quest Q waits on any incomplete `item` task with questId == Q.
+--   2. A task for parent quest P waits on any incomplete helper task with parentQuestId == P.
+local function filterReadyTasks(pool)
+  if not pool or #pool <= 1 then return pool end
+  local blockingItemQuests = {}
+  local blockingParentQuests = {}
+  for i = 1, #pool do
+    local t = pool[i]
+    if t.type == "item" and t.questId then
+      blockingItemQuests[t.questId] = true
+    end
+    if t.parentQuestId then
+      blockingParentQuests[t.parentQuestId] = true
+    end
+  end
+  local ready = {}
+  for i = 1, #pool do
+    local t = pool[i]
+    local blocked = false
+    if t.type == "turnin" and t.questId and blockingItemQuests[t.questId] then
+      blocked = true
+    elseif not t.parentQuestId and t.questId and blockingParentQuests[t.questId] then
+      blocked = true
+    end
+    if not blocked then
+      ready[#ready + 1] = t
+    end
+  end
+  return (#ready > 0) and ready or pool
+end
+
 -- Implements Section 3.2 of specs/compiled-guide-spec.md:
 -- 2+ incomplete tasks in a merged camp -> step.waypoint (overlap centroid);
 -- 2+ incomplete tasks in a hub step -> nearest/first incomplete hub NPC task;
@@ -1011,7 +1091,6 @@ function ns.ResolveArrowTarget(guide, step, trace)
   if not guide or not step then return nil end
   local incomplete = {}
   local incompleteRequired = {}
-  local allHubTasks = true
   for i = 1, #step.tasks do
     local task = step.tasks[i]
     if ns.EvalOnlyIf(task.onlyIf, task) then
@@ -1021,10 +1100,17 @@ function ns.ResolveArrowTarget(guide, step, trace)
         if not task.optional then
           incompleteRequired[#incompleteRequired + 1] = task
         end
-        if not isHubPointTask(task) then
-          allHubTasks = false
-        end
       end
+    end
+  end
+
+  local ready = filterReadyTasks(incomplete)
+  local readyRequired = filterReadyTasks(incompleteRequired)
+  local allHubTasks = true
+  for i = 1, #ready do
+    if not isHubPointTask(ready[i]) then
+      allHubTasks = false
+      break
     end
   end
 
@@ -1042,37 +1128,43 @@ function ns.ResolveArrowTarget(guide, step, trace)
     trace.allHubTasks = allHubTasks
   end
 
-  if #incomplete == 1 and (incomplete[1].waypoint or incomplete[1].objectiveWaypoints) then
-    selectedTask = incomplete[1]
-    local objWp, objLabel = resolveCompleteTaskWaypoint(incomplete[1], pm, px, py, trace)
+  if #ready == 1 and (ready[1].waypoint or ready[1].objectiveWaypoints) then
+    selectedTask = ready[1]
+    local objWp, objLabel = resolveCompleteTaskWaypoint(ready[1], pm, px, py, trace)
     if objWp then
       chosen = objWp
       label = objLabel
-      keepDistance = isSpecificLootTarget(incomplete[1], objWp, objLabel)
-      isArea = not keepDistance and not isPointNpcCompleteTarget(incomplete[1], objWp, objLabel)
+      keepDistance = isSpecificLootTarget(ready[1], objWp, objLabel)
+      isArea = not keepDistance and not isPointNpcCompleteTarget(ready[1], objWp, objLabel)
       if trace then
         trace.branch = "single_incomplete_task_objective"
-        trace.selectedTask = incomplete[1]
+        trace.selectedTask = ready[1]
       end
     else
-      chosen = incomplete[1].waypoint
-      label = ns.FormatArrowTaskLabel(incomplete[1])
+      chosen = ready[1].waypoint
+      label = ns.FormatArrowTaskLabel(ready[1])
       if selectedTask.type == "accept" and selectedTask.itemId
         and C_Item and C_Item.GetItemCount and (C_Item.GetItemCount(selectedTask.itemId) or 0) >= 1 then
         useItem = true
       elseif selectedTask.type == "complete" then
         keepDistance = isSpecificLootTarget(selectedTask, chosen, label)
         isArea = not keepDistance and not isPointNpcCompleteTarget(selectedTask, chosen, label)
+      elseif selectedTask.type == "item" and not selectedTask.vendorNpcId then
+        if selectedTask.objectId and not (chosen and chosen.spots and #chosen.spots > 1) then
+          keepDistance = true
+        else
+          isArea = true
+        end
       elseif selectedTask.type == "accept" and selectedTask.itemId then
         isArea = true
       end
       if trace then
         trace.branch = "single_incomplete_task"
-        trace.selectedTask = incomplete[1]
+        trace.selectedTask = ready[1]
       end
     end
-  elseif #incomplete >= 2 and allHubTasks then
-    local pool = (#incompleteRequired > 0) and incompleteRequired or incomplete
+  elseif #ready >= 2 and allHubTasks then
+    local pool = (#readyRequired > 0) and readyRequired or ready
     local bestTask = nil
     local bestDist = math.huge
     local candidates = trace and {} or nil
@@ -1105,17 +1197,17 @@ function ns.ResolveArrowTarget(guide, step, trace)
       end
     else
       chosen = step.waypoint
-      selectedTask = incomplete[1]
-      if incomplete[1] then label = ns.FormatArrowTaskLabel(incomplete[1]) end
+      selectedTask = ready[1]
+      if ready[1] then label = ns.FormatArrowTaskLabel(ready[1]) end
       if trace then
         trace.branch = "hub_fallback_step_waypoint"
         trace.candidates = candidates
       end
     end
-  elseif #incomplete >= 2 and step.waypoint then
+  elseif #ready >= 2 and step.waypoint then
     local hasMultiObjOrSpecific = false
-    for i = 1, #incomplete do
-      local t = incomplete[i]
+    for i = 1, #ready do
+      local t = ready[i]
       if t.type == "complete" and not t.objIndex and t.objectiveWaypoints and #t.objectiveWaypoints > 0 then
         hasMultiObjOrSpecific = true
         break
@@ -1128,7 +1220,7 @@ function ns.ResolveArrowTarget(guide, step, trace)
 
     local resolvedMerged = false
     if hasMultiObjOrSpecific then
-      local pool = (#incompleteRequired > 0) and incompleteRequired or incomplete
+      local pool = (#readyRequired > 0) and readyRequired or ready
       local bestCand = nil
       local bestDist = math.huge
       local candidates = trace and {} or nil
@@ -1182,8 +1274,8 @@ function ns.ResolveArrowTarget(guide, step, trace)
           isArea = true
         end
         label = bestCand.label or ns.FormatArrowTaskLabel(selectedTask)
-        if #incomplete > 1 and not useItem then
-          label = string.format("%s (+%d)", label, #incomplete - 1)
+        if #ready > 1 and not useItem then
+          label = string.format("%s (+%d)", label, #ready - 1)
         end
         if trace then
           trace.branch = "merged_camp_nearest_objective"
@@ -1198,12 +1290,12 @@ function ns.ResolveArrowTarget(guide, step, trace)
     if not resolvedMerged then
       chosen = step.waypoint
       isArea = true
-      local stepEffort = ns.FormatArrowStepLabel(incomplete)
+      local stepEffort = ns.FormatArrowStepLabel(ready)
       if stepEffort:find(" %(+", 1, false) then
         local spot = pickNearestSpot(chosen, pm, px, py)
         local ordered = {}
-        for i = 1, #incomplete do
-          local t = incomplete[i]
+        for i = 1, #ready do
+          local t = ready[i]
           local td = math.huge
           if t.waypoint and spot and spot.mapId == t.waypoint.mapId then
             local tsp = pickNearestSpot(t.waypoint, spot.mapId, spot.x, spot.y)
@@ -1230,10 +1322,10 @@ function ns.ResolveArrowTarget(guide, step, trace)
       end
     end
   else
-    chosen = step.waypoint or (incomplete[1] and incomplete[1].waypoint)
-    selectedTask = incomplete[1]
-    if incomplete[1] then
-      label = ns.FormatArrowTaskLabel(incomplete[1])
+    chosen = step.waypoint or (ready[1] and ready[1].waypoint)
+    selectedTask = ready[1]
+    if ready[1] then
+      label = ns.FormatArrowTaskLabel(ready[1])
       if selectedTask.type == "accept" and selectedTask.itemId
         and C_Item and C_Item.GetItemCount and (C_Item.GetItemCount(selectedTask.itemId) or 0) >= 1 then
         useItem = true
@@ -1246,7 +1338,7 @@ function ns.ResolveArrowTarget(guide, step, trace)
     end
     if trace then
       trace.branch = step.waypoint and "fallback_step_waypoint" or "fallback_first_incomplete_task"
-      trace.selectedTask = incomplete[1]
+      trace.selectedTask = ready[1]
     end
   end
 
