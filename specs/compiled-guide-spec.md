@@ -44,6 +44,7 @@ A **Step** is one UI card in the "next few steps" list and one logical stop in t
 
 * Contains 1 or more **Tasks**.
 * Has an optional primary `waypoint` driving the directional arrow.
+* Supports an optional `note` displayed inline under the step's tasks, plus optional `noteOnComplete = true` to echo carry-forward reminders (e.g. deferred split-objective quests, timed/stay-alive warnings) to chat when the step completes and advances.
 * Auto-advances when all **applicable, non-optional** tasks are complete (or when `onlyIf` evaluates to false).
 * Supports `sticky = true` (+ optional `unstickAt = "<stepId>"`) for background/along-the-way objectives that pin in the UI across multiple normal steps until finished.
 

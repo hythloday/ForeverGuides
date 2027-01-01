@@ -1486,6 +1486,138 @@ do
   end
   assert(foundRhapsodyBuy, "Expected Rhapsody Malt (2894) vendor buy task in Dun Morogh guide")
   assert(foundBoarBearStep, "Expected merged 317+384 step in Dun Morogh guide")
+
+  -- 28. Step transition chat notes (`noteOnComplete`) + Debug report note output + Dun Morogh split notes
+  local foundCoalbeardNote = false
+  local foundStoneanvilNote = false
+  local foundSunhammerStep = false
+  for _, st in ipairs(dmGuide.steps) do
+    for _, tk in ipairs(st.tasks) do
+      if tk.type == "complete" and tk.questId == 99162 then
+        if tk.objIndex == 3 then
+          assert(st.note and st.note:find("Treacherous Cold", 1, true) and st.note:find("1/3", 1, true),
+            "Expected deferred split note on Coalbeard's Rifle step, got " .. tostring(st.note))
+          assert(st.noteOnComplete == true, "Expected noteOnComplete=true on Coalbeard's Rifle step")
+          foundCoalbeardNote = true
+        elseif tk.objIndex == 1 then
+          assert(st.note and st.note:find("Treacherous Cold", 1, true) and st.note:find("2/3", 1, true),
+            "Expected deferred split note on Stoneanvil's Rifle step, got " .. tostring(st.note))
+          assert(st.noteOnComplete == true, "Expected noteOnComplete=true on Stoneanvil's Rifle step")
+          foundStoneanvilNote = true
+        elseif tk.objIndex == 2 then
+          assert(not st.note or not st.note:find("Treacherous Cold", 1, true),
+            "Final Sunhammer's Rifle step should not carry a deferral note, got " .. tostring(st.note))
+          foundSunhammerStep = true
+        end
+      end
+    end
+  end
+  assert(foundCoalbeardNote and foundStoneanvilNote and foundSunhammerStep,
+    "Expected all 3 split steps for Treacherous Cold (99162) in Dun Morogh guide")
+
+  -- Pure transition note engine behavior
+  local noteGuide = {
+    id = "synthetic_notes",
+    title = "Synthetic Notes",
+    faction = "Alliance",
+    minLevel = 1,
+    maxLevel = 10,
+    steps = {
+      {
+        id = "s001",
+        title = "Partial Camp",
+        note = "Only 1/3 for [Treacherous Cold] here — remaining 2 collected later on the route.",
+        noteOnComplete = true,
+        tasks = {
+          { type = "complete", questId = 99162, objIndex = 3, label = "Collect Coalbeard's Rifle" },
+        },
+      },
+      {
+        id = "s002",
+        title = "Pre-Step Only Note",
+        note = "Die to nearby mobs and resurrect at Spirit Healer.",
+        tasks = {
+          { type = "accept", questId = 99163, label = "Accept [Next Quest]" },
+        },
+      },
+      {
+        id = "s003",
+        title = "Skippable Timed Hub",
+        note = "Timed: [Fast Run] (5 min) — complete promptly after accepting.",
+        noteOnComplete = true,
+        tasks = {
+          { type = "accept", questId = 99164, label = "Accept [Fast Run]" },
+        },
+      },
+      {
+        id = "s004",
+        title = "Final Split Step",
+        note = "2/3 for [Treacherous Cold] here — final objective is in Loch Modan.",
+        noteOnComplete = true,
+        tasks = {
+          { type = "complete", questId = 99162, objIndex = 1, label = "Collect Stoneanvil's Rifle" },
+        },
+      },
+    },
+  }
+  ns.RegisterGuide(noteGuide)
+  ForeverGuideCharDB.activeGuideId = noteGuide.id
+  ForeverGuideCharDB.manualDone = {}
+  state.completed = {}
+  state.active = { [99162] = true }
+  state.objectives = {
+    [99162] = {
+      { text = "0/1 Stoneanvil's Rifle", numFulfilled = 0, numRequired = 1, finished = false },
+      { text = "0/1 Sunhammer's Rifle", numFulfilled = 0, numRequired = 1, finished = false },
+      { text = "0/1 Coalbeard's Rifle", numFulfilled = 0, numRequired = 1, finished = false },
+    },
+  }
+
+  -- Debug report surfaces active step note
+  local noteDbg = ns.BuildDebugReport()
+  assert(noteDbg:find('Step Note: "Only 1/3 for [Treacherous Cold]', 1, true),
+    "Expected Step Note in Debug report")
+  assert(noteDbg:find("[noteOnComplete]", 1, true),
+    "Expected [noteOnComplete] marker in Debug report")
+
+  -- Initial render & staying on same step do NOT emit chat note
+  ns.ResetStepTransitionNoteState()
+  assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[1]) == nil,
+    "Initial render must not emit transition note")
+  assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[1]) == nil,
+    "Staying on same step must not emit transition note")
+
+  -- Completing s001 naturally emits its note ONCE when advancing to s002
+  state.objectives[99162][3].finished = true
+  local emitted1 = ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[2])
+  assert(emitted1 == noteGuide.steps[1].note,
+    "Expected s001 note on natural completion transition, got " .. tostring(emitted1))
+  -- Never double-emits if re-evaluated after moving back/forth
+  assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[1]) == nil)
+  assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[2]) == nil,
+    "Must not re-emit already announced transition note")
+
+  -- Completing s002 (note without noteOnComplete=true) must NOT emit
+  state.active[99163] = true
+  assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[3]) == nil,
+    "Pre-step note without noteOnComplete must not echo on completion")
+
+  -- Manually skipping s003 via ns.SkipStep must NOT emit
+  ns.SkipStep(noteGuide.id, noteGuide.steps[3])
+  assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[4]) == nil,
+    "Manually skipped step must not echo transition note")
+
+  -- Completing the final step (activeStep == nil) DOES emit noteOnComplete
+  state.objectives[99162][1].finished = true
+  local emittedFinal = ns.ConsumeStepTransitionNote(noteGuide, nil)
+  assert(emittedFinal == noteGuide.steps[4].note,
+    "Expected final step's noteOnComplete on guide completion transition, got " .. tostring(emittedFinal))
+
+  -- Switching guides resets tracking without emitting the previous guide's note
+  ns.ResetStepTransitionNoteState()
+  assert(ns.ConsumeStepTransitionNote(noteGuide, noteGuide.steps[1]) == nil)
+  assert(ns.ConsumeStepTransitionNote(dmGuide, dmGuide.steps[1]) == nil,
+    "Switching guides must not emit previous guide's step note")
 end
 
 print("ALL ADDON ENGINE, AUTO-ACCEPT, DEBUG & COMPILED GUIDE TESTS PASSED (" .. #guideFiles .. " guides verified)")

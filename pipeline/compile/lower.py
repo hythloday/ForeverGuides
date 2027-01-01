@@ -429,6 +429,7 @@ def lower_tour_to_guide(
                 note_parts.append(f"Do not die/release spirit while {', '.join(sa_notes)} is active.")
             if note_parts:
                 hub_step["note"] = " ".join(note_parts)
+                hub_step["noteOnComplete"] = True
             steps.append(hub_step)
 
         else:
@@ -739,3 +740,126 @@ def lower_multi_zone_tour(
         results.append((mid, guide, stats))
 
     return results
+
+
+DEFAULT_PREVIEW_HORIZON = 3
+
+
+def _task_gate_signature(task: dict[str, Any]) -> tuple[Any, ...]:
+    """Return a hashable signature of non-level visibility gates on a task."""
+    oi = task.get("onlyIf")
+    if not isinstance(oi, dict):
+        return ()
+    parts: list[tuple[str, Any]] = []
+    for key in ("races", "classes", "questsActive"):
+        vals = oi.get(key)
+        if vals:
+            parts.append((key, tuple(sorted(vals))))
+    skills = oi.get("skills")
+    if skills:
+        norm_skills = tuple(
+            sorted(
+                (sk.get("id"), sk.get("name"), sk.get("minRank", 1))
+                for sk in skills
+                if isinstance(sk, dict)
+            )
+        )
+        if norm_skills:
+            parts.append(("skills", norm_skills))
+    return tuple(parts)
+
+
+def _step_accepts_task_note(step: dict[str, Any], task: dict[str, Any]) -> bool:
+    """True if a note about `task` is safe to display at step level without leaking to non-matching players."""
+    sig = _task_gate_signature(task)
+    if not sig:
+        return True
+    tasks = step.get("tasks") or []
+    return bool(tasks) and all(_task_gate_signature(t) == sig for t in tasks)
+
+
+def annotate_ux_notes(
+    guides: list[dict[str, Any]],
+    quest_names: dict[int, str],
+    *,
+    preview_horizon: int = DEFAULT_PREVIEW_HORIZON,
+) -> int:
+    """Post-lowering pass that adds surprise-driven UX notes to finalized Guide IR steps.
+
+    Currently annotates deferred split-objective quests: when a quest's `complete` tasks
+    with `objIndex` span multiple steps and the next part lies beyond `preview_horizon`
+    (invisible in the addon's `Next:` preview) or in a later guide part, adds a concise
+    inline `note` and sets `noteOnComplete = True` so the addon also echoes it on step advance.
+
+    Returns the number of steps annotated.
+    """
+    # quest_id -> ordered dict mapping (g_idx, s_idx) -> set of objIndex values completed there
+    quest_split_steps: dict[int, dict[tuple[int, int], set[int]]] = {}
+
+    for g_idx, guide in enumerate(guides):
+        for s_idx, step in enumerate(guide.get("steps") or []):
+            for task in step.get("tasks") or []:
+                if task.get("type") != "complete":
+                    continue
+                qid = task.get("questId")
+                obj_idx = task.get("objIndex")
+                if qid is None or obj_idx is None:
+                    continue
+                if not _step_accepts_task_note(step, task):
+                    continue
+                by_step = quest_split_steps.setdefault(int(qid), {})
+                by_step.setdefault((g_idx, s_idx), set()).add(int(obj_idx))
+
+    # (g_idx, s_idx) -> list of note sentences to attach (in deterministic quest_id order)
+    pending_notes: dict[tuple[int, int], list[str]] = {}
+
+    for qid in sorted(quest_split_steps.keys()):
+        by_step = quest_split_steps[qid]
+        if len(by_step) < 2:
+            continue
+        ordered_parts = sorted(by_step.items(), key=lambda kv: kv[0])
+        total_objs = sum(len(objs) for _, objs in ordered_parts)
+        qname = quest_names.get(qid) or f"Quest {qid}"
+
+        cum_done = 0
+        for part_idx in range(len(ordered_parts) - 1):
+            (g_idx, s_idx), objs = ordered_parts[part_idx]
+            (next_g_idx, next_s_idx), _ = ordered_parts[part_idx + 1]
+            cum_done += len(objs)
+            remaining = total_objs - cum_done
+
+            cross_guide = next_g_idx != g_idx
+            gap = (next_s_idx - s_idx) if not cross_guide else (preview_horizon + 1)
+            if not cross_guide and gap <= preview_horizon:
+                continue
+
+            prefix = f"Only {cum_done}/{total_objs}" if part_idx == 0 else f"{cum_done}/{total_objs}"
+            if cross_guide:
+                next_title = guides[next_g_idx].get("title") or "a later part"
+                tail = (
+                    f"final objective is in {next_title}."
+                    if remaining == 1
+                    else f"remaining {remaining} are in {next_title}."
+                )
+            else:
+                tail = (
+                    "final objective collected later on the route."
+                    if remaining == 1
+                    else f"remaining {remaining} collected later on the route."
+                )
+            msg = f"{prefix} for [{qname}] here — {tail}"
+            pending_notes.setdefault((g_idx, s_idx), []).append(msg)
+
+    annotated_steps = 0
+    for (g_idx, s_idx), msgs in sorted(pending_notes.items()):
+        step = guides[g_idx]["steps"][s_idx]
+        existing = (step.get("note") or "").strip()
+        new_msgs = [m for m in msgs if m not in existing]
+        if not new_msgs:
+            continue
+        combined = " ".join([existing, *new_msgs]) if existing else " ".join(new_msgs)
+        step["note"] = combined
+        step["noteOnComplete"] = True
+        annotated_steps += 1
+
+    return annotated_steps

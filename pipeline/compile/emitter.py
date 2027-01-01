@@ -35,7 +35,7 @@ GUIDE_KEY_ORDER = [
     "minLevel", "maxLevel", "nextGuide", "meta", "steps",
 ]
 META_KEY_ORDER = ["gameBuild", "interfaceVersion", "questieDbCommit", "compiledAt"]
-STEP_KEY_ORDER = ["id", "title", "onlyIf", "waypoint", "note", "sticky", "unstickAt", "tasks"]
+STEP_KEY_ORDER = ["id", "title", "onlyIf", "waypoint", "note", "noteOnComplete", "sticky", "unstickAt", "tasks"]
 WAYPOINT_KEY_ORDER = ["mapId", "x", "y", "radius", "spots"]
 ONLYIF_KEY_ORDER = ["races", "classes", "skills", "questsCompleted", "questsNotCompleted", "questsActive", "minLevel", "maxLevel"]
 SKILL_KEY_ORDER = ["id", "name", "minRank"]
@@ -163,7 +163,7 @@ def _ordered_items(d: dict[str, Any], key_order: list[str] | None) -> list[tuple
 def _should_omit(k: str, v: Any) -> bool:
     if v is None:
         return True
-    if k in ("optional", "sticky") and v is False:
+    if k in ("optional", "sticky", "noteOnComplete") and v is False:
         return True
     if k == "radius" and v == 15:
         return True
