@@ -16,6 +16,7 @@ import json
 import math
 import re
 import sqlite3
+import time
 from collections import defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -666,8 +667,11 @@ def main() -> None:
     parser.add_argument("--title", type=str, default=None)
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--out-lua", type=Path, default=None)
+    parser.add_argument("--no-lua", action="store_true", help="Skip emitting and verifying Lua guide output.")
+    parser.add_argument("--metrics-out", type=Path, default=None, help="Optional path to write compiler metrics JSON sidecar.")
     args = parser.parse_args()
 
+    t0 = time.perf_counter()
     guide = compile_dungeon_guide(
         db_path=args.db,
         dungeon_query=args.dungeon,
@@ -677,17 +681,48 @@ def main() -> None:
         guide_id=args.id,
         title=args.title,
     )
-    out_json = args.out_json or (REPO_ROOT / "build" / "guides" / f"{guide['id']}.json")
-    out_lua = args.out_lua or (REPO_ROOT / "addon" / "Guides" / f"{guide['id']}.lua")
+    compile_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+
+    if args.out_json is None:
+        out_json = REPO_ROOT / "build" / "guides" / f"{guide['id']}.json"
+    elif args.out_json.is_dir():
+        out_json = args.out_json / f"{guide['id']}.json"
+    else:
+        out_json = args.out_json
+
+    if args.out_lua is None:
+        out_lua = REPO_ROOT / "addon" / "Guides" / f"{guide['id']}.lua"
+    elif args.out_lua.is_dir():
+        out_lua = args.out_lua / f"{guide['id']}.lua"
+    else:
+        out_lua = args.out_lua
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(guide, indent=2) + "\n", encoding="utf-8")
 
-    lua_src = emit_lua(guide)
-    out_lua.parent.mkdir(parents=True, exist_ok=True)
-    out_lua.write_text(lua_src, encoding="utf-8")
-    verify_lua_syntax(out_lua)
-    print(f"Wrote {out_json} and {out_lua} ({len(lua_src):,} bytes, Lua 5.1 verified)")
+    if not args.no_lua:
+        lua_src = emit_lua(guide)
+        out_lua.parent.mkdir(parents=True, exist_ok=True)
+        out_lua.write_text(lua_src, encoding="utf-8")
+        verify_lua_syntax(out_lua)
+        print(f"Wrote {out_json} and {out_lua} ({len(lua_src):,} bytes, Lua 5.1 verified)")
+    else:
+        print(f"Wrote {out_json}")
+
+    if args.metrics_out is not None:
+        args.metrics_out.parent.mkdir(parents=True, exist_ok=True)
+        args.metrics_out.write_text(
+            json.dumps(
+                {
+                    "kind": "dungeon",
+                    "guide_ids": [guide["id"]],
+                    "compile_ms": compile_ms,
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
 
 if __name__ == "__main__":

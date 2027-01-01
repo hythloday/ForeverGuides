@@ -16,8 +16,9 @@ import json
 import math
 import re
 import sqlite3
+import time
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -2612,6 +2613,7 @@ def compile_zone_guide(
     solver: str = "sop",
     allow_death_skips: bool = False,
     player_class: str | None = None,
+    metrics_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     conn = sqlite3.connect(str(db_path))
     meta_rows = dict(conn.execute("SELECT key, value FROM ingest_meta").fetchall())
@@ -2716,6 +2718,25 @@ def compile_zone_guide(
         if player_class:
             guide["classes"] = [player_class]
         validate_guide(guide)
+        if metrics_out is not None:
+            metrics_out.update(
+                {
+                    "kind": "zone",
+                    "solver": "sop",
+                    "guide_ids": [guide["id"]],
+                    "solver_metrics": asdict(metrics),
+                    "lowering_stats": {
+                        k: (sorted(v) if isinstance(v, set) else v)
+                        for k, v in stats.items()
+                    },
+                    "attachments": {
+                        "profession": prof_attached,
+                        "class": cls_attached,
+                        "cross_zone_pickups": cz_attached,
+                        "foreign_zone_objectives": fz_attached,
+                    },
+                }
+            )
         ds_info = f", {stats['death_skips']} death-skips" if allow_death_skips else ""
         timed_info = f", {metrics.timed_overflows} timed overflows" if metrics.timed_overflows else ""
         prof_info = f", {prof_attached} profession quests tagged" if prof_attached else ""
@@ -3258,6 +3279,27 @@ def compile_zone_guide(
     if player_class:
         guide["classes"] = [player_class]
     validate_guide(guide)
+    if metrics_out is not None:
+        metrics_out.update(
+            {
+                "kind": "zone",
+                "solver": "greedy",
+                "guide_ids": [guide["id"]],
+                "lowering_stats": {
+                    "completed": len(completed),
+                    "total_quests": len(quests),
+                    "merged_camp_steps": merged_step_count,
+                    "dungeon_pickups": len(picked_dungeon_qids),
+                    "final_sim_level": sim_level,
+                },
+                "attachments": {
+                    "profession": prof_attached,
+                    "class": cls_attached,
+                    "cross_zone_pickups": cz_attached,
+                    "foreign_zone_objectives": fz_attached,
+                },
+            }
+        )
     prof_info = f", {prof_attached} profession quests tagged" if prof_attached else ""
     cls_info = f", {cls_attached} class quests tagged" if cls_attached else ""
     cz_info = f", {cz_attached} cross-zone pickups" if cz_attached else ""
@@ -3288,6 +3330,7 @@ def compile_multi_zone_guides(
     ils_iterations: int = 8,
     transit_override_sec: float | None = None,
     player_class: str | None = None,
+    metrics_out: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Compile a multi-zone bracket via SOP and auto-split into chained per-visit guides.
 
@@ -3475,6 +3518,17 @@ def compile_multi_zone_guides(
 
     seg_summary = " -> ".join(f"{g['title']} ({len(g['steps'])} steps)" for g in guides)
     timed_info = f", {metrics.timed_overflows} timed overflows" if metrics.timed_overflows else ""
+    if metrics_out is not None:
+        metrics_out.update(
+            {
+                "kind": "multi_zone",
+                "solver": "sop",
+                "guide_ids": [g["id"] for g in guides],
+                "solver_metrics": asdict(metrics),
+                "total_quests": len(graph.quests),
+                "parts": len(guides),
+            }
+        )
     print(
         f"Compiled multi-zone '{guide_id_prefix}' [SOP]: {len(guides)} parts [{seg_summary}], "
         f"{len(graph.quests)} quests, travel {metrics.travel_yards:.0f} yds / {metrics.hub_visits} hubs{timed_info}, "
@@ -3515,7 +3569,12 @@ def main() -> None:
     parser.add_argument("--allow-death-skips", action="store_true", help="Allow level <=10 Spirit Healer death-skip edges (SOP solver only).")
     parser.add_argument("--out-json", type=Path, default=None)
     parser.add_argument("--out-lua", type=Path, default=None)
+    parser.add_argument("--no-lua", action="store_true", help="Skip emitting and verifying Lua guide output.")
+    parser.add_argument("--metrics-out", type=Path, default=None, help="Optional path to write compiler/solver metrics JSON sidecar.")
     args = parser.parse_args()
+
+    t0 = time.perf_counter()
+    metrics_payload: dict[str, Any] = {}
 
     if args.map_ids:
         map_ids = [int(tok.strip()) for tok in args.map_ids.split(",") if tok.strip()]
@@ -3536,20 +3595,35 @@ def main() -> None:
             allow_death_skips=args.allow_death_skips,
             start_map_id=None if args.any_start_zone else map_ids[0],
             player_class=args.player_class,
+            metrics_out=metrics_payload,
         )
-        json_dir = args.out_json if (args.out_json and args.out_json.is_dir()) else (REPO_ROOT / "build" / "guides")
-        lua_dir = args.out_lua if (args.out_lua and args.out_lua.is_dir()) else (REPO_ROOT / "addon" / "Guides")
+        compile_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+        metrics_payload["compile_ms"] = compile_ms
+        json_dir = args.out_json if args.out_json is not None else (REPO_ROOT / "build" / "guides")
+        lua_dir = args.out_lua if args.out_lua is not None else (REPO_ROOT / "addon" / "Guides")
         json_dir.mkdir(parents=True, exist_ok=True)
-        lua_dir.mkdir(parents=True, exist_ok=True)
+        # Prune stale multi-zone parts from earlier compiles of the same prefix
+        for stale in json_dir.glob(f"{args.id}_p*.json"):
+            stale.unlink(missing_ok=True)
+        if not args.no_lua:
+            lua_dir.mkdir(parents=True, exist_ok=True)
+            for stale in lua_dir.glob(f"{args.id}_p*.lua"):
+                stale.unlink(missing_ok=True)
         for g in guides:
             gid = g["id"]
             oj = json_dir / f"{gid}.json"
-            ol = lua_dir / f"{gid}.lua"
             oj.write_text(json.dumps(g, indent=2) + "\n", encoding="utf-8")
-            lua_src = emit_lua(g)
-            ol.write_text(lua_src, encoding="utf-8")
-            verify_lua_syntax(ol)
-            print(f"Wrote {oj} and {ol} ({len(lua_src):,} bytes, Lua 5.1 verified)")
+            if not args.no_lua:
+                ol = lua_dir / f"{gid}.lua"
+                lua_src = emit_lua(g)
+                ol.write_text(lua_src, encoding="utf-8")
+                verify_lua_syntax(ol)
+                print(f"Wrote {oj} and {ol} ({len(lua_src):,} bytes, Lua 5.1 verified)")
+            else:
+                print(f"Wrote {oj}")
+        if args.metrics_out is not None:
+            args.metrics_out.parent.mkdir(parents=True, exist_ok=True)
+            args.metrics_out.write_text(json.dumps(metrics_payload, indent=2) + "\n", encoding="utf-8")
         return
 
     if args.map_id is None:
@@ -3557,8 +3631,19 @@ def main() -> None:
     if not args.title:
         parser.error("--title is required when compiling a single --map-id.")
 
-    out_json = args.out_json or (REPO_ROOT / "build" / "guides" / f"{args.id}.json")
-    out_lua = args.out_lua or (REPO_ROOT / "addon" / "Guides" / f"{args.id}.lua")
+    if args.out_json is None:
+        out_json = REPO_ROOT / "build" / "guides" / f"{args.id}.json"
+    elif args.out_json.is_dir():
+        out_json = args.out_json / f"{args.id}.json"
+    else:
+        out_json = args.out_json
+
+    if args.out_lua is None:
+        out_lua = REPO_ROOT / "addon" / "Guides" / f"{args.id}.lua"
+    elif args.out_lua.is_dir():
+        out_lua = args.out_lua / f"{args.id}.lua"
+    else:
+        out_lua = args.out_lua
 
     guide = compile_zone_guide(
         db_path=args.db,
@@ -3578,16 +3663,26 @@ def main() -> None:
         solver=args.solver,
         allow_death_skips=args.allow_death_skips,
         player_class=args.player_class,
+        metrics_out=metrics_payload,
     )
+    compile_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    metrics_payload["compile_ms"] = compile_ms
 
     out_json.parent.mkdir(parents=True, exist_ok=True)
     out_json.write_text(json.dumps(guide, indent=2) + "\n", encoding="utf-8")
 
-    lua_src = emit_lua(guide)
-    out_lua.parent.mkdir(parents=True, exist_ok=True)
-    out_lua.write_text(lua_src, encoding="utf-8")
-    verify_lua_syntax(out_lua)
-    print(f"Wrote {out_json} and {out_lua} ({len(lua_src):,} bytes, Lua 5.1 verified)")
+    if not args.no_lua:
+        lua_src = emit_lua(guide)
+        out_lua.parent.mkdir(parents=True, exist_ok=True)
+        out_lua.write_text(lua_src, encoding="utf-8")
+        verify_lua_syntax(out_lua)
+        print(f"Wrote {out_json} and {out_lua} ({len(lua_src):,} bytes, Lua 5.1 verified)")
+    else:
+        print(f"Wrote {out_json}")
+
+    if args.metrics_out is not None:
+        args.metrics_out.parent.mkdir(parents=True, exist_ok=True)
+        args.metrics_out.write_text(json.dumps(metrics_payload, indent=2) + "\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
