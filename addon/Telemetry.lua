@@ -3,7 +3,7 @@
 -- heuristic calibration and future directed route synthesis.
 local _, ns = ...
 
-local SCHEMA_VERSION = 1
+local SCHEMA_VERSION = 2
 
 -- Adaptive trajectory sampling thresholds
 local POLL_INTERVAL_SEC = 0.5
@@ -16,6 +16,12 @@ local IDLE_THRESHOLD_SEC = 25.0
 local GAP_BREAK_SEC = 12.0
 local TELEPORT_MIN_YDS = 50.0
 local TELEPORT_SPEED_MULT = 2.5
+
+-- Event attribution & arrival thresholds
+local CAMP_ARRIVE_OBJ_MAX_YDS = 150.0
+local HUB_ARRIVE_SERVICE_MAX_YDS = 80.0
+local STEP_BOUNDARY_ATTRIBUTION_SEC = 2.0
+local POST_COMBAT_LOOT_SEC = 15.0
 
 -- Track point flag bitmask (packed as integer for compact SavedVariables)
 local FLAG_FALLING = 1
@@ -168,23 +174,30 @@ local function classifyStepKind(step)
     return "travel"
   end
   local tasks = step.tasks or {}
-  local completeCount = 0
+  local campQuests = {}
+  local campQuestCount = 0
   local hasHub = false
   local hasCamp = false
   for i = 1, #tasks do
     local t = tasks[i]
-    if t.type == "complete" then
-      hasCamp = true
-      completeCount = completeCount + 1
-    elseif t.type == "accept" and t.itemId then
-      hasCamp = true
-      completeCount = completeCount + 1
-    elseif t.type == "accept" or t.type == "turnin" or t.type == "train" or (t.type == "item" and t.vendorNpcId) then
-      hasHub = true
+    if ns.EvalOnlyIf(t.onlyIf, t) then
+      if t.type == "complete" or (t.type == "accept" and t.itemId) then
+        hasCamp = true
+        local qk = t.questId or ("task:" .. i)
+        if not campQuests[qk] then
+          campQuests[qk] = true
+          campQuestCount = campQuestCount + 1
+        end
+      elseif t.type == "accept" or t.type == "turnin" or t.type == "train" or (t.type == "item" and t.vendorNpcId) then
+        hasHub = true
+      end
     end
   end
-  if hasCamp and not hasHub then
-    return (completeCount >= 2) and "merged_camp" or "camp"
+  if hasCamp and hasHub then
+    return "mixed"
+  end
+  if hasCamp then
+    return (campQuestCount >= 2) and "merged_camp" or "camp"
   end
   if hasHub then
     return "hub"
@@ -201,20 +214,34 @@ local function summarizeStepTasks(step)
     train = 0,
     other = 0,
     distinctNpcs = 0,
+    distinctCampQuests = 0,
     questIds = {},
   }
   local seenNpc = {}
   local seenQ = {}
+  local seenCampQ = {}
   local tasks = (step and step.tasks) or {}
   for i = 1, #tasks do
     local t = tasks[i]
     if ns.EvalOnlyIf(t.onlyIf, t) then
       if t.type == "accept" then
         counts.accept = counts.accept + 1
+        if t.itemId then
+          local qk = t.questId or ("task:" .. i)
+          if not seenCampQ[qk] then
+            seenCampQ[qk] = true
+            counts.distinctCampQuests = counts.distinctCampQuests + 1
+          end
+        end
       elseif t.type == "turnin" then
         counts.turnin = counts.turnin + 1
       elseif t.type == "complete" then
         counts.complete = counts.complete + 1
+        local qk = t.questId or ("task:" .. i)
+        if not seenCampQ[qk] then
+          seenCampQ[qk] = true
+          counts.distinctCampQuests = counts.distinctCampQuests + 1
+        end
       elseif t.type == "item" and t.vendorNpcId then
         counts.vendor = counts.vendor + 1
       elseif t.type == "train" then
@@ -299,10 +326,19 @@ local runtime = {
   t0 = 0,
   activeStep = nil,       -- live step summary table being populated
   activeStepRef = nil,    -- guide step table reference
-  activeStepQuestSet = {},
+  activeStepHubQuestSet = {},
+  activeStepCompleteQuestSet = {},
+  activeStepCompleteQuestIds = {},
+  activeStepAcceptQuestSet = {},
+  activeStepTurninQuestSet = {},
+  lastFinishedStep = nil,
+  lastFinishedTs = 0,
+  lastFinishedAcceptSet = {},
+  lastFinishedTurninSet = {},
   activeArrowTarget = nil,
   lastActiveTs = 0,
   lastPollTs = 0,
+  idleBackfilled = false,
   -- Track segment state
   curTrack = nil,
   lastRec = nil,          -- { t, m, x, y, c, wx, wy, spd, flags, heading }
@@ -313,18 +349,82 @@ local runtime = {
   lastZone = nil,         -- { t, m, x, y, c, wx, wy, sz }
   -- Combat state
   curCombat = nil,
+  lastCombat = nil,
+  lastCombatEndNow = 0,
   -- Death state
   curDeath = nil,
   -- Objective progress cache for detecting obj ticks: objCache[questId][objIdx] = numFulfilled
   objCache = {},
 }
 
+local function resetRuntimeState()
+  runtime.session = nil
+  runtime.activeStep = nil
+  runtime.activeStepRef = nil
+  runtime.activeStepHubQuestSet = {}
+  runtime.activeStepCompleteQuestSet = {}
+  runtime.activeStepCompleteQuestIds = {}
+  runtime.activeStepAcceptQuestSet = {}
+  runtime.activeStepTurninQuestSet = {}
+  runtime.lastFinishedStep = nil
+  runtime.lastFinishedTs = 0
+  runtime.lastFinishedAcceptSet = {}
+  runtime.lastFinishedTurninSet = {}
+  runtime.activeArrowTarget = nil
+  runtime.idleBackfilled = false
+  runtime.curTrack = nil
+  runtime.lastRec = nil
+  runtime.lastPoll = nil
+  runtime.onTaxi = false
+  runtime.taxiStart = nil
+  runtime.lastZone = nil
+  runtime.curCombat = nil
+  runtime.lastCombat = nil
+  runtime.lastCombatEndNow = 0
+  runtime.curDeath = nil
+  runtime.objCache = {}
+end
+
+local function markPlayerActive(now)
+  runtime.lastActiveTs = now
+  runtime.idleBackfilled = false
+end
+
 function ns.InitTelemetryDB()
+  local needsMigration = false
+  local prevEnabled = true
   if type(ForeverGuideTelemetryDB) ~= "table" then
-    ForeverGuideTelemetryDB = {}
+    needsMigration = true
+  else
+    local existingVer = ForeverGuideTelemetryDB.schemaVersion
+    if type(existingVer) == "number" and existingVer > SCHEMA_VERSION then
+      -- SavedVariables came from a newer addon version: preserve it untouched
+      -- (do not wipe or overwrite; IsTelemetryEnabled() pauses recording).
+      return ForeverGuideTelemetryDB
+    end
+    if ForeverGuideTelemetryDB.enabled == false then
+      prevEnabled = false
+    end
+    if type(existingVer) ~= "number" or existingVer < SCHEMA_VERSION then
+      needsMigration = true
+    end
   end
+
+  if needsMigration then
+    -- Schema version bump / fresh install: zero previous data so legacy buggy
+    -- recordings never pollute cleaned telemetry, while preserving enabled flag.
+    ForeverGuideTelemetryDB = {
+      schemaVersion = SCHEMA_VERSION,
+      enabled = prevEnabled,
+      mapMeta = {},
+      questMeta = {},
+      sessions = {},
+    }
+    resetRuntimeState()
+    return ForeverGuideTelemetryDB
+  end
+
   local tdb = ForeverGuideTelemetryDB
-  tdb.schemaVersion = SCHEMA_VERSION
   if tdb.enabled == nil then
     tdb.enabled = true
   end
@@ -336,11 +436,17 @@ end
 
 function ns.IsTelemetryEnabled()
   local tdb = ns.InitTelemetryDB()
+  if type(tdb.schemaVersion) == "number" and tdb.schemaVersion > SCHEMA_VERSION then
+    return false
+  end
   return tdb.enabled ~= false
 end
 
 function ns.SetTelemetryEnabled(val)
   local tdb = ns.InitTelemetryDB()
+  if type(tdb.schemaVersion) == "number" and tdb.schemaVersion > SCHEMA_VERSION then
+    return false
+  end
   tdb.enabled = val and true or false
   if not tdb.enabled then
     runtime.curTrack = nil
@@ -357,16 +463,7 @@ function ns.ClearTelemetryDB()
     questMeta = {},
     sessions = {},
   }
-  runtime.session = nil
-  runtime.activeStep = nil
-  runtime.activeStepRef = nil
-  runtime.activeStepQuestSet = {}
-  runtime.curTrack = nil
-  runtime.lastRec = nil
-  runtime.lastPoll = nil
-  runtime.curCombat = nil
-  runtime.curDeath = nil
-  runtime.objCache = {}
+  resetRuntimeState()
 end
 
 local function relTime(now)
@@ -410,6 +507,8 @@ local function recordMapMeta(mapId)
   end
   tdb.mapMeta[mapId] = entry
 end
+
+local finishActiveStep
 
 local function ensureSession(guide)
   if not ns.IsTelemetryEnabled() then return nil end
@@ -477,12 +576,25 @@ local function ensureSession(guide)
   runtime.t0 = now
   runtime.lastActiveTs = now
   runtime.lastPollTs = now
+  runtime.idleBackfilled = false
   runtime.activeStep = nil
   runtime.activeStepRef = nil
-  runtime.activeStepQuestSet = {}
+  runtime.activeStepHubQuestSet = {}
+  runtime.activeStepCompleteQuestSet = {}
+  runtime.activeStepCompleteQuestIds = {}
+  runtime.activeStepAcceptQuestSet = {}
+  runtime.activeStepTurninQuestSet = {}
+  runtime.lastFinishedStep = nil
+  runtime.lastFinishedTs = 0
+  runtime.lastFinishedAcceptSet = {}
+  runtime.lastFinishedTurninSet = {}
   runtime.curTrack = nil
   runtime.lastRec = nil
   runtime.lastPoll = nil
+  runtime.curCombat = nil
+  runtime.lastCombat = nil
+  runtime.lastCombatEndNow = 0
+  runtime.objCache = {}
   return sess
 end
 
@@ -539,9 +651,10 @@ local function markStepArrived(now)
   if not st or st.arrivedTs ~= nil then return end
   st.arrivedTs = relTime(now)
   st.travelSec = round2(math.max(0, st.arrivedTs - st.startTs - (st._travelIdleSec or 0)))
+  runtime.idleBackfilled = false
 end
 
-local function finishActiveStep(now, manualSkipped, partial)
+finishActiveStep = function(now, manualSkipped, partial)
   local st = runtime.activeStep
   if not st then return end
   local endRel = relTime(now)
@@ -576,9 +689,39 @@ local function finishActiveStep(now, manualSkipped, partial)
   if safeBool(IsInGroup) then
     st.inGroup = true
   end
+
+  runtime.lastFinishedStep = st
+  runtime.lastFinishedTs = now
+  runtime.lastFinishedAcceptSet = runtime.activeStepAcceptQuestSet or {}
+  runtime.lastFinishedTurninSet = runtime.activeStepTurninQuestSet or {}
+
   runtime.activeStep = nil
   runtime.activeStepRef = nil
-  runtime.activeStepQuestSet = {}
+  runtime.activeStepHubQuestSet = {}
+  runtime.activeStepCompleteQuestSet = {}
+  runtime.activeStepCompleteQuestIds = {}
+  runtime.activeStepAcceptQuestSet = {}
+  runtime.activeStepTurninQuestSet = {}
+end
+
+local function seedStepObjCache(questIds)
+  runtime.objCache = {}
+  if not C_QuestLog or not C_QuestLog.GetQuestObjectives or not C_QuestLog.IsOnQuest then
+    return
+  end
+  for i = 1, #questIds do
+    local qid = questIds[i]
+    if C_QuestLog.IsOnQuest(qid) then
+      local objs = C_QuestLog.GetQuestObjectives(qid)
+      if objs then
+        local cache = {}
+        for oi = 1, #objs do
+          cache[oi] = (objs[oi].numFulfilled or 0)
+        end
+        runtime.objCache[qid] = cache
+      end
+    end
+  end
 end
 
 local function startActiveStep(sess, guide, step, arrowTarget, now)
@@ -617,6 +760,7 @@ local function startActiveStep(sess, guide, step, arrowTarget, now)
     deaths = 0,
     manualSkipped = false,
     manualTasks = 0,
+    detouredMap = false,
     taskCounts = counts,
     startLevel = safeNum(UnitLevel, "player") or 1,
     startXp = safeNum(UnitXP, "player") or 0,
@@ -636,7 +780,7 @@ local function startActiveStep(sess, guide, step, arrowTarget, now)
     _speedSamples = 0,
   }
 
-  local arriveRadius = (kind == "camp" or kind == "merged_camp") and 45 or ((wp and wp.radius) or 20)
+  local arriveRadius = (kind == "camp" or kind == "merged_camp" or kind == "mixed") and 45 or ((wp and wp.radius) or 20)
   if euclid and euclid <= arriveRadius then
     st.arrivedTs = startRel
     st.travelSec = 0
@@ -645,11 +789,43 @@ local function startActiveStep(sess, guide, step, arrowTarget, now)
   sess.steps[#sess.steps + 1] = st
   runtime.activeStep = st
   runtime.activeStepRef = step
-  runtime.activeStepQuestSet = {}
-  for i = 1, #counts.questIds do
-    runtime.activeStepQuestSet[counts.questIds[i]] = true
+  runtime.idleBackfilled = false
+
+  local hubSet = {}
+  local compSet = {}
+  local compIds = {}
+  local accSet = {}
+  local trnSet = {}
+  local tasks = step.tasks or {}
+  for i = 1, #tasks do
+    local t = tasks[i]
+    if ns.EvalOnlyIf(t.onlyIf, t) and t.questId then
+      local qid = t.questId
+      if t.type == "complete" or (t.type == "accept" and t.itemId) then
+        if not compSet[qid] then
+          compSet[qid] = true
+          compIds[#compIds + 1] = qid
+        end
+        if t.type == "accept" then
+          accSet[qid] = true
+        end
+      elseif t.type == "accept" then
+        hubSet[qid] = true
+        accSet[qid] = true
+      elseif t.type == "turnin" then
+        hubSet[qid] = true
+        trnSet[qid] = true
+      end
+    end
   end
+
+  runtime.activeStepHubQuestSet = hubSet
+  runtime.activeStepCompleteQuestSet = compSet
+  runtime.activeStepCompleteQuestIds = compIds
+  runtime.activeStepAcceptQuestSet = accSet
+  runtime.activeStepTurninQuestSet = trnSet
   runtime.activeArrowTarget = arrowTarget
+  seedStepObjCache(compIds)
 end
 
 -- Called from UI.lua RefreshUI whenever visible step / arrow target updates
@@ -684,7 +860,7 @@ end
 function ns.TelemetryOnManualAction(actionKind, guideId, stepId, taskIdx)
   if not ns.IsTelemetryEnabled() then return end
   local now = getNow()
-  runtime.lastActiveTs = now
+  markPlayerActive(now)
   local st = runtime.activeStep
   if not st or st.stepId ~= stepId then return end
   if actionKind == "skip" then
@@ -694,19 +870,20 @@ function ns.TelemetryOnManualAction(actionKind, guideId, stepId, taskIdx)
   end
 end
 
-local function logQuestEvent(ev, data)
+local function logQuestEvent(ev, data, overrideStep)
   if not ns.IsTelemetryEnabled() then return end
   local sess = ensureSession()
   if not sess then return end
   local now = getNow()
-  runtime.lastActiveTs = now
+  markPlayerActive(now)
 
   local pm, px, py = safePlayerPos()
   if pm then recordMapMeta(pm) end
+  local targetStep = overrideStep or runtime.activeStep
   local rec = {
     t = relTime(now),
     ev = ev,
-    stepId = runtime.activeStep and runtime.activeStep.stepId or nil,
+    stepId = targetStep and targetStep.stepId or nil,
     m = pm,
     x = px and round4(px) or nil,
     y = py and round4(py) or nil,
@@ -720,8 +897,14 @@ local function logQuestEvent(ev, data)
   end
   sess.quests[#sess.quests + 1] = rec
 
-  if rec.q and runtime.activeStepQuestSet[rec.q] then
-    markStepArrived(now)
+  if not overrideStep and runtime.activeStep and rec.q then
+    if (ev == "accept" or ev == "turnin") and runtime.activeStepHubQuestSet[rec.q] then
+      markStepArrived(now)
+    elseif (ev == "obj" or ev == "drop_hit" or ev == "drop_miss") and runtime.activeStepCompleteQuestSet[rec.q] then
+      if rec.ad == nil or rec.ad <= CAMP_ARRIVE_OBJ_MAX_YDS then
+        markStepArrived(now)
+      end
+    end
   end
 end
 
@@ -730,6 +913,7 @@ function ns.TelemetryOnQuestAccepted(arg1, arg2)
   if isSecret(arg1) or isSecret(arg2) then return end
   local questId = (type(arg2) == "number" and arg2) or arg1
   if type(questId) ~= "number" or questId <= 0 then return end
+  local now = getNow()
   local timeLimit = getQuestTimeLimit(questId)
   local tdb = ns.InitTelemetryDB()
   if timeLimit then
@@ -737,41 +921,86 @@ function ns.TelemetryOnQuestAccepted(arg1, arg2)
     qm.limitSec = timeLimit
     tdb.questMeta[questId] = qm
   end
+
+  local overrideStep = nil
+  if not runtime.activeStepAcceptQuestSet[questId]
+    and runtime.lastFinishedStep
+    and (now - (runtime.lastFinishedTs or 0)) <= STEP_BOUNDARY_ATTRIBUTION_SEC
+    and runtime.lastFinishedAcceptSet[questId] then
+    overrideStep = runtime.lastFinishedStep
+  end
+
   logQuestEvent("accept", {
     q = questId,
     tl = timeLimit,
     npc = getNpcId("npc"),
-  })
+  }, overrideStep)
 end
 
 function ns.TelemetryOnQuestTurnedIn(questId, xpReward, moneyReward)
   if not ns.IsTelemetryEnabled() then return end
   if isSecret(questId) or type(questId) ~= "number" or questId <= 0 then return end
+  local now = getNow()
   local xp = (not isSecret(xpReward) and type(xpReward) == "number") and xpReward or nil
   local tdb = ns.InitTelemetryDB()
+
+  -- Attribute turn-in to the step that actually owned this turn-in task.
+  -- In WoW, QUEST_LOG_UPDATE / UNIT_QUEST_LOG_CHANGED often advance the active
+  -- step milliseconds before QUEST_TURNED_IN fires.
+  local targetStep = runtime.activeStep
+  local attributedToPrev = false
+  if not runtime.activeStepTurninQuestSet[questId]
+    and runtime.lastFinishedStep
+    and (now - (runtime.lastFinishedTs or 0)) <= STEP_BOUNDARY_ATTRIBUTION_SEC
+    and runtime.lastFinishedTurninSet[questId] then
+    targetStep = runtime.lastFinishedStep
+    attributedToPrev = true
+  end
+
   if xp and xp > 0 then
     local qm = tdb.questMeta[questId] or {}
     qm.xpReward = xp
     qm.seenLevel = safeNum(UnitLevel, "player") or qm.seenLevel
     tdb.questMeta[questId] = qm
-    if runtime.activeStep then
-      runtime.activeStep.questXpAwarded = (runtime.activeStep.questXpAwarded or 0) + xp
+    if targetStep then
+      targetStep.questXpAwarded = (targetStep.questXpAwarded or 0) + xp
     end
   end
+
+  -- If UnitXP updated after finishActiveStep ran, keep step boundary XP aligned
+  -- with the step receiving questXpAwarded.
+  if attributedToPrev and targetStep then
+    local curLvl = safeNum(UnitLevel, "player")
+    local curXp = safeNum(UnitXP, "player")
+    local curXpMax = safeNum(UnitXPMax, "player")
+    local curRested = safeNum(GetXPExhaustion)
+    if curLvl and curXp and (curLvl ~= targetStep.endLevel or curXp ~= targetStep.endXp) then
+      targetStep.endLevel = curLvl
+      targetStep.endXp = curXp
+      if curXpMax then targetStep.endXpMax = curXpMax end
+      if curRested ~= nil then targetStep.endRested = curRested end
+      if runtime.activeStep then
+        runtime.activeStep.startLevel = curLvl
+        runtime.activeStep.startXp = curXp
+        if curXpMax then runtime.activeStep.startXpMax = curXpMax end
+        if curRested ~= nil then runtime.activeStep.startRested = curRested end
+      end
+    end
+  end
+
   runtime.objCache[questId] = nil
   logQuestEvent("turnin", {
     q = questId,
     xp = xp,
     npc = getNpcId("npc"),
-  })
+  }, attributedToPrev and targetStep or nil)
 end
 
 function ns.TelemetryOnQuestLogUpdate()
   if not ns.IsTelemetryEnabled() then return end
   if not C_QuestLog or not C_QuestLog.GetQuestObjectives then return end
-  local st = runtime.activeStep
-  if not st or not st.taskCounts or not st.taskCounts.questIds then return end
-  local qids = st.taskCounts.questIds
+  local qids = runtime.activeStepCompleteQuestIds
+  if not qids or #qids == 0 then return end
   for i = 1, #qids do
     local qid = qids[i]
     if C_QuestLog.IsOnQuest and C_QuestLog.IsOnQuest(qid) then
@@ -809,8 +1038,13 @@ end
 function ns.TelemetryOnNpcService(kind)
   if not ns.IsTelemetryEnabled() then return end
   local now = getNow()
-  if runtime.activeStep and runtime.activeStep.kind == "hub" then
-    markStepArrived(now)
+  local st = runtime.activeStep
+  if st and (st.kind == "hub" or st.kind == "mixed") then
+    local pm, px, py = safePlayerPos()
+    local d = currentArrowDist(pm, px, py)
+    if d == nil or d <= HUB_ARRIVE_SERVICE_MAX_YDS then
+      markStepArrived(now)
+    end
   end
   logQuestEvent(kind, { npc = getNpcId("npc") })
 end
@@ -818,12 +1052,16 @@ end
 function ns.TelemetryOnMobLooted(npcId, lootedItemIds)
   if not ns.IsTelemetryEnabled() then return end
   local now = getNow()
-  runtime.lastActiveTs = now
+  markPlayerActive(now)
   if runtime.activeStep then
     runtime.activeStep.kills = (runtime.activeStep.kills or 0) + 1
   end
   if runtime.curCombat then
     runtime.curCombat.kills = (runtime.curCombat.kills or 0) + 1
+  elseif runtime.lastCombat
+    and not runtime.lastCombat.died
+    and (now - (runtime.lastCombatEndNow or 0)) <= POST_COMBAT_LOOT_SEC then
+    runtime.lastCombat.kills = (runtime.lastCombat.kills or 0) + 1
   end
 
   -- Check if any active-step optional item-drop accept quest targets this npcId
@@ -865,7 +1103,9 @@ function ns.TelemetryOnCombatStart()
   local sess = ensureSession()
   if not sess then return end
   local now = getNow()
-  runtime.lastActiveTs = now
+  markPlayerActive(now)
+  runtime.lastCombat = nil
+  runtime.lastCombatEndNow = 0
   local pm, px, py = safePlayerPos()
   if pm then recordMapMeta(pm) end
   local tLvl = nil
@@ -895,7 +1135,7 @@ function ns.TelemetryOnCombatEnd(died)
   local c = runtime.curCombat
   if not c then return end
   local now = getNow()
-  runtime.lastActiveTs = now
+  markPlayerActive(now)
   local dur = round2(math.max(0, now - c.startNow))
   c.dur = dur
   c.died = died == true or c.died
@@ -912,6 +1152,8 @@ function ns.TelemetryOnCombatEnd(died)
       runtime.activeStep.travelCombatSec = (runtime.activeStep.travelCombatSec or 0) + dur
     end
   end
+  runtime.lastCombat = c
+  runtime.lastCombatEndNow = now
   runtime.curCombat = nil
 end
 
@@ -920,7 +1162,7 @@ function ns.TelemetryOnPlayerDead()
   local sess = ensureSession()
   if not sess then return end
   local now = getNow()
-  runtime.lastActiveTs = now
+  markPlayerActive(now)
   if runtime.curCombat then
     ns.TelemetryOnCombatEnd(true)
   end
@@ -1076,6 +1318,11 @@ function ns.TelemetryPoll(now)
       dur = dur,
       taxi = false,
     }
+    if runtime.activeStep and runtime.activeStep.arrivedTs == nil
+      and runtime.activeStep.wp and runtime.activeStep.wp.mapId
+      and runtime.activeStep.wp.mapId ~= pm then
+      runtime.activeStep.detouredMap = true
+    end
     closeTrackSegment()
   end
   runtime.lastZone = { t = now, m = pm, x = px, y = py, c = cont, wx = wx, wy = wy, sz = getSubZone() }
@@ -1091,18 +1338,28 @@ function ns.TelemetryPoll(now)
   end
 
   if stepDist >= 1.5 or inCombat then
-    runtime.lastActiveTs = now
+    markPlayerActive(now)
   end
 
   local st = runtime.activeStep
   if st then
     if safeBool(IsInGroup) then st.inGroup = true end
     local isAfk = safeBool(UnitIsAFK, "player")
-    if isAfk or (not inCombat and (now - runtime.lastActiveTs) >= IDLE_THRESHOLD_SEC) then
+    local passiveIdle = (not inCombat) and ((now - runtime.lastActiveTs) >= IDLE_THRESHOLD_SEC)
+    if isAfk or passiveIdle then
+      local addIdle = pollDt
+      if passiveIdle and not isAfk and not runtime.idleBackfilled then
+        local phaseStart = (st.arrivedTs == nil) and st.startTs or st.arrivedTs
+        local phaseElapsed = math.max(0, relTime(now) - phaseStart)
+        local curPhaseIdle = (st.arrivedTs == nil) and (st._travelIdleSec or 0) or (st._workIdleSec or 0)
+        local maxBackfill = math.max(0, phaseElapsed - curPhaseIdle - pollDt)
+        addIdle = pollDt + math.min(IDLE_THRESHOLD_SEC, maxBackfill)
+        runtime.idleBackfilled = true
+      end
       if st.arrivedTs == nil then
-        st._travelIdleSec = (st._travelIdleSec or 0) + pollDt
+        st._travelIdleSec = (st._travelIdleSec or 0) + addIdle
       else
-        st._workIdleSec = (st._workIdleSec or 0) + pollDt
+        st._workIdleSec = (st._workIdleSec or 0) + addIdle
       end
       st.idleSec = round2((st._travelIdleSec or 0) + (st._workIdleSec or 0))
     end
@@ -1115,7 +1372,7 @@ function ns.TelemetryPoll(now)
       local tgt = runtime.activeArrowTarget or st.wp
       if tgt and tgt.mapId and tgt.x and tgt.y then
         local dTgt = ns.GetVectorToTarget(pm, px, py, tgt.mapId, tgt.x, tgt.y)
-        local arriveR = (st.kind == "camp" or st.kind == "merged_camp") and 45 or (tgt.radius or 20)
+        local arriveR = (st.kind == "camp" or st.kind == "merged_camp" or st.kind == "mixed") and 45 or (tgt.radius or 20)
         if dTgt and dTgt <= arriveR then
           markStepArrived(now)
         end
@@ -1208,24 +1465,28 @@ end
 
 function ns.GetTelemetryStats()
   local tdb = ns.InitTelemetryDB()
+  local sessions = type(tdb.sessions) == "table" and tdb.sessions or {}
+  local mapMeta = type(tdb.mapMeta) == "table" and tdb.mapMeta or {}
   local totalSteps, totalQuests, totalCombats, totalDeaths, totalTransits, totalTrackPts = 0, 0, 0, 0, 0, 0
-  for i = 1, #tdb.sessions do
-    local s = tdb.sessions[i]
-    totalSteps = totalSteps + #(s.steps or {})
-    totalQuests = totalQuests + #(s.quests or {})
-    totalCombats = totalCombats + #(s.combats or {})
-    totalDeaths = totalDeaths + #(s.deaths or {})
-    totalTransits = totalTransits + #(s.transits or {})
-    local tracks = s.tracks or {}
-    for ti = 1, #tracks do
-      totalTrackPts = totalTrackPts + #(tracks[ti].pts or {})
+  for i = 1, #sessions do
+    local s = sessions[i]
+    if type(s) == "table" then
+      totalSteps = totalSteps + #(s.steps or {})
+      totalQuests = totalQuests + #(s.quests or {})
+      totalCombats = totalCombats + #(s.combats or {})
+      totalDeaths = totalDeaths + #(s.deaths or {})
+      totalTransits = totalTransits + #(s.transits or {})
+      local tracks = s.tracks or {}
+      for ti = 1, #tracks do
+        totalTrackPts = totalTrackPts + #(tracks[ti].pts or {})
+      end
     end
   end
   local mapCount = 0
-  for _ in pairs(tdb.mapMeta) do mapCount = mapCount + 1 end
+  for _ in pairs(mapMeta) do mapCount = mapCount + 1 end
   return {
-    enabled = tdb.enabled ~= false,
-    sessions = #tdb.sessions,
+    enabled = ns.IsTelemetryEnabled(),
+    sessions = #sessions,
     maps = mapCount,
     steps = totalSteps,
     quests = totalQuests,

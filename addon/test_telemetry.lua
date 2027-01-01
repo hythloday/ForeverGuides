@@ -176,7 +176,7 @@ ns.TelemetrySyncActiveStep(guide, guide.steps[1], { mapId = 1429, x = 0.4800, y 
 ns.TelemetryPoll(state.now)
 
 local tdb = ForeverGuideTelemetryDB
-assert(tdb and tdb.schemaVersion == 1, "Expected schemaVersion 1")
+assert(tdb and tdb.schemaVersion == 2, "Expected schemaVersion 2")
 assert(#tdb.sessions == 1, "Expected 1 session")
 local sess = tdb.sessions[1]
 assert(sess.guideId == "test_elwynn", "Expected guideId")
@@ -441,6 +441,272 @@ do
     "Secret UnitIsAFK value must not trigger false AFK idle time, got " .. tostring(s2.steps[1].idleSec))
   assert(s2.deaths[1] and s2.deaths[1].rezSick == false,
     "Secret aura table must safely evaluate to rezSick=false")
+end
+
+-- 9. Schema v1 -> v2 migration zeroes previous buggy data while preserving enabled flag
+do
+  ForeverGuideTelemetryDB = {
+    schemaVersion = 1,
+    enabled = false,
+    mapMeta = { [1426] = { name = "Dun Morogh", worldW = 4925, worldH = 3283.3 } },
+    questMeta = { [318] = { xpReward = 160 } },
+    sessions = { { id = "legacy-1", steps = { { stepId = "s036", workSec = 411.8 } } } },
+  }
+  local migrated = ns.InitTelemetryDB()
+  assert(migrated.schemaVersion == 2, "Expected migrated schemaVersion == 2")
+  assert(migrated.enabled == false, "Migration must preserve enabled=false preference")
+  assert(#migrated.sessions == 0, "Migration must wipe legacy sessions")
+  assert(next(migrated.mapMeta) == nil, "Migration must wipe legacy mapMeta")
+  assert(next(migrated.questMeta) == nil, "Migration must wipe legacy questMeta")
+
+  -- Unversioned legacy DB with enabled omitted defaults enabled=true and zeroes data
+  ForeverGuideTelemetryDB = {
+    sessions = { { id = "legacy-0" } },
+  }
+  local migrated2 = ns.InitTelemetryDB()
+  assert(migrated2.schemaVersion == 2 and migrated2.enabled == true and #migrated2.sessions == 0,
+    "Expected unversioned DB migration to schemaVersion 2 with enabled=true and empty sessions")
+
+  -- Newer schemaVersion (> SCHEMA_VERSION, e.g. downgrade to older addon) must NOT be wiped or mutated
+  ForeverGuideTelemetryDB = {
+    schemaVersion = 5,
+    enabled = true,
+    futureField = "preserve-me",
+    mapMeta = { [1426] = { name = "Dun Morogh" } },
+    questMeta = { [318] = { xpReward = 160 } },
+    sessions = { { id = "v5-session-1", steps = {} } },
+  }
+  local kept = ns.InitTelemetryDB()
+  assert(kept.schemaVersion == 5, "Newer schemaVersion must not be downgraded or wiped")
+  assert(kept.futureField == "preserve-me" and #kept.sessions == 1 and kept.sessions[1].id == "v5-session-1",
+    "Newer schema data must remain completely untouched")
+  assert(ns.IsTelemetryEnabled() == false, "Recording must pause when SavedVariables schemaVersion > SCHEMA_VERSION")
+  ns.TelemetryPoll(state.now + 1.0)
+  ns.TelemetryOnQuestAccepted(1, 7)
+  assert(#ForeverGuideTelemetryDB.sessions == 1 and ForeverGuideTelemetryDB.schemaVersion == 5,
+    "Paused older addon must not append records to newer schema DB")
+end
+
+-- 10. Step kind classification: EvalOnlyIf filtering, distinct camp quests, and mixed steps
+do
+  ns.ClearTelemetryDB()
+  local classGuide = {
+    id = "test_kinds",
+    title = "Test Kinds",
+    faction = "Alliance",
+    minLevel = 1,
+    maxLevel = 15,
+    steps = {
+      {
+        id = "k1",
+        title = "The Perfect Stout",
+        waypoint = { mapId = 1429, x = 0.4800, y = 0.4300 },
+        tasks = {
+          { type = "complete", questId = 315, label = "Collect Shimmerweed" },
+          -- Inactive profession turn-in (player has no Leatherworking) must NOT make this a hub
+          { type = "turnin", questId = 96031, npcId = 1466, label = "Turn in [Camping 101]",
+            onlyIf = { skills = { { id = 165, name = "Leatherworking", minRank = 1 } } } },
+        },
+      },
+      {
+        id = "k2",
+        title = "A Favor for Evershine",
+        waypoint = { mapId = 1429, x = 0.4800, y = 0.4300 },
+        tasks = {
+          -- Two objectives of the SAME quest must stay "camp" (distinctCampQuests == 1), not "merged_camp"
+          { type = "complete", questId = 319, objIndex = 2, label = "Kill Elder Crag Boar" },
+          { type = "complete", questId = 319, objIndex = 3, label = "Kill Snow Leopard" },
+        },
+      },
+      {
+        id = "k3",
+        title = "Mixed Camp & Turnin",
+        waypoint = { mapId = 1429, x = 0.4800, y = 0.4300 },
+        tasks = {
+          { type = "complete", questId = 315, label = "Collect Shimmerweed" },
+          { type = "turnin", questId = 318, npcId = 1374, label = "Turn in [Evershine]" },
+        },
+      },
+    },
+  }
+  ns.RegisterGuide(classGuide)
+  ns.SetActiveGuide(classGuide.id)
+  state.mapId = 1429
+  state.x = 0.4800
+  state.y = 0.4300
+
+  ns.TelemetrySyncActiveStep(classGuide, classGuide.steps[1], { mapId = 1429, x = 0.4800, y = 0.4300 })
+  ns.TelemetrySyncActiveStep(classGuide, classGuide.steps[2], { mapId = 1429, x = 0.4800, y = 0.4300 })
+  ns.TelemetrySyncActiveStep(classGuide, classGuide.steps[3], { mapId = 1429, x = 0.4800, y = 0.4300 })
+
+  local s = ForeverGuideTelemetryDB.sessions[1]
+  assert(s.steps[1].kind == "camp", "Inactive onlyIf turnin must not classify camp as hub, got " .. tostring(s.steps[1].kind))
+  assert(s.steps[2].kind == "camp" and s.steps[2].taskCounts.distinctCampQuests == 1,
+    "Single-quest multi-objective step must be 'camp' with distinctCampQuests=1, got " .. tostring(s.steps[2].kind))
+  assert(s.steps[3].kind == "mixed", "Active camp + active turnin must be 'mixed', got " .. tostring(s.steps[3].kind))
+end
+
+-- 11. No premature arrival on turn-in hubs from stale objCache or distant NPC services,
+--     and no premature camp arrival from distant (>150 yd) stray obj ticks
+do
+  ns.ClearTelemetryDB()
+  ns.SetActiveGuide(guide.id)
+  state.mapId = 1429
+  state.x = 0.5000
+  state.y = 0.3700
+  state.active[7] = true
+  state.objectives[7] = { { text = "7/8 Kobold Vermin slain", numFulfilled = 7, numRequired = 8, finished = false } }
+
+  -- Start camp s002, then simulate 8/8 completing right as step transitions to distant turn-in hub s004 (~155 yds away)
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  state.objectives[7][1].numFulfilled = 8
+  -- Move even farther away (~500 yds) before switching to hub s004
+  state.x = 0.6300
+  state.y = 0.3700
+  ns.TelemetrySyncActiveStep(guide, guide.steps[4], { mapId = 1429, x = 0.4800, y = 0.4300, radius = 15 })
+
+  local s = ForeverGuideTelemetryDB.sessions[1]
+  local hubStep = s.steps[2]
+  local questsBefore = #s.quests
+  ns.TelemetryOnQuestLogUpdate()
+  assert(hubStep.arrivedTs == nil, "Stale obj progress on turn-in hub must NOT mark hub arrived")
+  assert(#s.quests == questsBefore, "Turn-in hub must NOT emit spurious obj ticks on QUEST_LOG_UPDATE")
+
+  -- Opening a random vendor 500 yds away from hub must NOT mark hub arrived
+  ns.TelemetryOnNpcService("vendor")
+  assert(hubStep.arrivedTs == nil, "Distant vendor (>80 yds) must NOT mark hub arrived")
+
+  -- Distant obj tick (>150 yds) on a camp step must NOT mark camp arrived
+  state.x = 0.6500 -- >500 yds from s002 (0.50, 0.37)
+  state.y = 0.3700
+  state.objectives[7] = { { text = "1/8", numFulfilled = 1, numRequired = 8, finished = false } }
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  local campStep = s.steps[3]
+  assert(campStep.arrivedTs == nil, "Expected campStep to start in travel phase")
+  state.objectives[7][1].numFulfilled = 2
+  ns.TelemetryOnQuestLogUpdate()
+  assert(campStep.arrivedTs == nil, "Stray obj tick >150 yds away must NOT prematurely mark camp arrived")
+
+  -- Move within 100 yds of camp waypoint -> obj tick marks arrived
+  state.x = 0.5200 -- ~70 yds east of 0.5000
+  state.objectives[7][1].numFulfilled = 3
+  ns.TelemetryOnQuestLogUpdate()
+  assert(campStep.arrivedTs ~= nil, "Nearby obj tick (<=150 yds) should mark camp arrived")
+end
+
+-- 12. Cross-step boundary attribution for QUEST_TURNED_IN and QUEST_ACCEPTED
+do
+  ns.ClearTelemetryDB()
+  ns.SetActiveGuide(guide.id)
+  state.mapId = 1429
+  state.x = 0.4800
+  state.y = 0.4300
+  state.level = 4
+  state.xp = 1000
+  state.xpMax = 2100
+
+  -- Case A: WoW updates UnitXP and advances step (via QUEST_LOG_UPDATE) 0.05s BEFORE QUEST_TURNED_IN fires
+  ns.TelemetrySyncActiveStep(guide, guide.steps[4], { mapId = 1429, x = 0.4800, y = 0.4300, radius = 15 })
+  state.now = state.now + 5.0
+  state.xp = 1450 -- XP already applied
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  state.now = state.now + 0.05
+  ns.TelemetryOnQuestTurnedIn(7, 450, 0)
+
+  local s = ForeverGuideTelemetryDB.sessions[1]
+  assert(s.steps[1].questXpAwarded == 450, "Late QUEST_TURNED_IN must credit previous hub step, got " .. tostring(s.steps[1].questXpAwarded))
+  assert(s.steps[2].questXpAwarded == 0, "Next camp step must not receive previous hub's questXpAwarded")
+  assert(s.quests[#s.quests].stepId == "s004", "Late turnin event must carry previous hub stepId")
+
+  -- Case B: UnitXP updates AFTER step transition right before QUEST_TURNED_IN
+  ns.ClearTelemetryDB()
+  ns.SetActiveGuide(guide.id)
+  state.xp = 1000
+  ns.TelemetrySyncActiveStep(guide, guide.steps[4], { mapId = 1429, x = 0.4800, y = 0.4300, radius = 15 })
+  state.now = state.now + 5.0
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  state.now = state.now + 0.05
+  state.xp = 1450
+  ns.TelemetryOnQuestTurnedIn(7, 450, 0)
+
+  local sb = ForeverGuideTelemetryDB.sessions[1]
+  assert(sb.steps[1].questXpAwarded == 450 and sb.steps[1].endXp == 1450, "Previous step endXp must align with late XP update")
+  assert(sb.steps[2].startXp == 1450 and sb.steps[2].questXpAwarded == 0, "Next step startXp must align with late XP update")
+
+  -- Case C: Late QUEST_ACCEPTED after hub s001 advances to distant camp s002
+  ns.ClearTelemetryDB()
+  ns.SetActiveGuide(guide.id)
+  ns.TelemetrySyncActiveStep(guide, guide.steps[1], { mapId = 1429, x = 0.4800, y = 0.4300, radius = 15 })
+  state.now = state.now + 2.0
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  state.now = state.now + 0.05
+  ns.TelemetryOnQuestAccepted(1, 7)
+
+  local sc = ForeverGuideTelemetryDB.sessions[1]
+  assert(sc.quests[#sc.quests].stepId == "s001", "Late QUEST_ACCEPTED must attribute to previous hub s001")
+  assert(sc.steps[2].arrivedTs == nil, "Late QUEST_ACCEPTED from hub must NOT mark camp s002 arrived")
+end
+
+-- 13. Post-combat loot kill attribution (LOOT_OPENED fires after PLAYER_REGEN_ENABLED)
+do
+  ns.ClearTelemetryDB()
+  ns.SetActiveGuide(guide.id)
+  state.x = 0.5000
+  state.y = 0.3700
+  state.combat = true
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  ns.TelemetryOnCombatStart()
+  state.now = state.now + 8.0
+  state.combat = false
+  ns.TelemetryOnCombatEnd(false)
+
+  -- Loot corpse 3s after combat ended -> must increment lastCombat.kills
+  state.now = state.now + 3.0
+  ns.TelemetryOnMobLooted(6, {})
+  local s = ForeverGuideTelemetryDB.sessions[1]
+  assert(s.combats[1].kills == 1, "Post-combat loot within 15s must increment combat kills, got " .. tostring(s.combats[1].kills))
+
+  -- Start & end a second combat, then loot 20s later (>15s window) -> must NOT attribute to old combat
+  state.combat = true
+  state.now = state.now + 2.0
+  ns.TelemetryOnCombatStart()
+  state.now = state.now + 6.0
+  state.combat = false
+  ns.TelemetryOnCombatEnd(false)
+  state.now = state.now + 20.0
+  ns.TelemetryOnMobLooted(6, {})
+  assert(s.combats[2].kills == 0, "Loot >15s after combat must NOT attribute to old combat")
+end
+
+-- 14. Passive idle grace backfill (no 25s leak) & cross-zone detouredMap detection
+do
+  ns.ClearTelemetryDB()
+  ns.SetActiveGuide(guide.id)
+  state.mapId = 1429
+  state.x = 0.5000
+  state.y = 0.3700
+  state.afk = false
+  state.combat = false
+  ns.TelemetrySyncActiveStep(guide, guide.steps[2], { mapId = 1429, x = 0.5000, y = 0.3700, radius = 45 })
+  ns.TelemetryPoll(state.now)
+
+  -- Stand still for 60s (120 polls x 0.5s) without /afk flag
+  for _ = 1, 120 do
+    state.now = state.now + 0.5
+    ns.TelemetryPoll(state.now)
+  end
+  ns.TelemetrySyncActiveStep(guide, guide.steps[4], { mapId = 1429, x = 0.4800, y = 0.4300, radius = 15 })
+  local s = ForeverGuideTelemetryDB.sessions[1]
+  assert(s.steps[1].idleSec >= 59.0, "Passive idle backfill should capture ~60s, got " .. tostring(s.steps[1].idleSec))
+  assert(s.steps[1].workSec <= 1.5, "Passive idle backfill must not leak 25s into workSec, got " .. tostring(s.steps[1].workSec))
+
+  -- Cross-zone detour during travel to Elwynn (1429) hub -> detouredMap = true
+  state.now = state.now + 1.0
+  state.mapId = 1436 -- detour into Westfall
+  state.x = 0.5655
+  state.y = 0.5264
+  ns.TelemetryPoll(state.now)
+  assert(s.steps[2].detouredMap == true, "Voluntary cross-zone border crossing during travel must set detouredMap=true")
 end
 
 print("ALL TELEMETRY TESTS PASSED")

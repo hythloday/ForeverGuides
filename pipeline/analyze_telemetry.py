@@ -18,6 +18,17 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
+# Minimum schema version accepted by default (v2 fixes arrival, step kind,
+# boundary XP, combat kill, and idle-backfill bugs from v1).
+MIN_SCHEMA_VERSION = 2
+
+# Minimum unbiased airborne duration (seconds) to classify an IsFalling span as a
+# genuine cliff drop rather than a normal flat-ground jump (~0.8s -> 0.5-1.0s at 0.5s poll).
+CLIFF_DROP_MIN_DUR_SEC = 1.5
+
+# Minimum hub step samples required before emitting an OLS regression fit
+HUB_OLS_MIN_SAMPLES = 4
+
 # Track flag bits (must match addon/Telemetry.lua)
 FLAG_FALLING = 1
 FLAG_INDOORS = 2
@@ -302,7 +313,8 @@ def extract_terrain_features(
             pts = [p for raw in pts_raw if (p := parse_track_point(raw)) is not None]
             total_pts += len(pts)
 
-            fall_start: dict[str, Any] | None = None
+            fall_anchor: dict[str, Any] | None = None
+            fall_start_t: float | None = None
             for i, p in enumerate(pts):
                 prev = pts[i - 1] if i > 0 else None
                 f = p["flags"]
@@ -312,19 +324,21 @@ def extract_terrain_features(
                 is_fall = bool(f & FLAG_FALLING)
                 was_fall = bool(pf & FLAG_FALLING)
                 if is_fall and not was_fall:
-                    fall_start = prev or p
-                elif not is_fall and was_fall and fall_start is not None:
-                    dur = round(p["t"] - fall_start["t"], 2)
-                    horiz = round(_pt_dist(fall_start, p, w, h), 1)
-                    if dur >= 0.4 or horiz >= 5.0:
+                    fall_anchor = prev or p
+                    fall_start_t = p["t"]
+                elif not is_fall and was_fall and fall_anchor is not None and fall_start_t is not None:
+                    dur = round(p["t"] - fall_start_t, 2)
+                    horiz = round(_pt_dist(fall_anchor, p, w, h), 1)
+                    if dur >= CLIFF_DROP_MIN_DUR_SEC:
                         cliff_drops.append({
                             "mapId": map_id,
-                            "from": [round(fall_start["x"], 4), round(fall_start["y"], 4)],
+                            "from": [round(fall_anchor["x"], 4), round(fall_anchor["y"], 4)],
                             "to": [round(p["x"], 4), round(p["y"], 4)],
                             "durSec": dur,
                             "horizYds": horiz,
                         })
-                    fall_start = None
+                    fall_anchor = None
+                    fall_start_t = None
 
                 # 2. Cave / building entrances (FLAG_INDOORS flip)
                 if prev and bool(f & FLAG_INDOORS) != bool(pf & FLAG_INDOORS):
@@ -381,12 +395,24 @@ def _summary(vals: list[float]) -> dict[str, Any] | None:
     }
 
 
-def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
+def analyze_telemetry(
+    databases: list[dict[str, Any]],
+    *,
+    min_schema_version: int = MIN_SCHEMA_VERSION,
+) -> dict[str, Any]:
     map_meta: dict[int, dict[str, Any]] = {}
     quest_meta: dict[int, dict[str, Any]] = {}
     sessions: list[dict[str, Any]] = []
+    accepted_dbs = 0
+    skipped_legacy_dbs = 0
 
     for tdb in databases:
+        ver = tdb.get("schemaVersion")
+        ver_num = int(ver) if isinstance(ver, (int, float)) else 0
+        if ver_num < min_schema_version:
+            skipped_legacy_dbs += 1
+            continue
+        accepted_dbs += 1
         for k, v in (tdb.get("mapMeta") or {}).items():
             if isinstance(v, dict):
                 map_meta[int(k)] = v
@@ -403,6 +429,7 @@ def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
     # Accumulators
     tortuosity_all: list[float] = []
     tortuosity_by_map: dict[int, list[float]] = defaultdict(list)
+    moving_speed_unmounted: list[float] = []
     eff_speed_unmounted: list[float] = []
     high_tortuosity_legs: list[dict[str, Any]] = []
 
@@ -446,12 +473,13 @@ def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
             wp = st.get("wp") or {}
             mid = wp.get("mapId")
 
-            # Travel speed & tortuosity
+            # Travel speed & tortuosity (skip voluntary cross-zone detours)
             euclid = st.get("travelEuclidYds")
             path_yds = st.get("travelPathYds") or 0.0
             travel_sec = st.get("travelSec") or 0.0
             avg_spd = st.get("avgMoveSpeed")
-            if euclid and euclid >= 30.0 and path_yds >= 20.0 and travel_sec >= 2.0:
+            detoured = bool(st.get("detouredMap"))
+            if not detoured and euclid and euclid >= 30.0 and path_yds >= 20.0 and travel_sec >= 2.0:
                 ratio = path_yds / euclid
                 if 0.8 <= ratio <= 6.0:
                     tortuosity_all.append(ratio)
@@ -468,10 +496,12 @@ def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
                             "ratio": round(ratio, 2),
                             "travelSec": travel_sec,
                         })
-                if avg_spd and avg_spd <= 8.5 and (st.get("travelCombatSec") or 0) == 0:
-                    eff_speed_unmounted.append(euclid / travel_sec)
+                if avg_spd and avg_spd <= 8.5:
+                    moving_speed_unmounted.append(float(avg_spd))
+                    if (st.get("travelCombatSec") or 0) == 0:
+                        eff_speed_unmounted.append(euclid / travel_sec)
 
-            # Work times (exclude group play for solo baseline)
+            # Work times (exclude group play and mixed hub+camp steps for solo baseline)
             work_sec = st.get("workSec")
             tc = st.get("taskCounts") or {}
             if not in_group and isinstance(work_sec, (int, float)) and work_sec > 0:
@@ -490,7 +520,7 @@ def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
                     camp_single_work.append(float(work_sec))
                 elif kind == "merged_camp":
                     camp_merged_work.append(float(work_sec))
-                    n_comp = max(2, int(tc.get("complete") or 2))
+                    n_comp = max(2, int(tc.get("distinctCampQuests") or tc.get("complete") or 2))
                     camp_merged_per_quest.append(float(work_sec) / n_comp)
 
             # Unrested solo XP ratio
@@ -563,8 +593,12 @@ def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
             if ev == "obj" and isinstance(q.get("ad"), (int, float)):
                 arrow_errors.append(float(q["ad"]))
 
-    # Fit hub overhead + per-NPC work time
-    hub_fit = _ols_slope_intercept(hub_x_tasks, hub_y_work)
+    # Fit hub overhead + per-NPC work time (require sufficient sample size)
+    hub_fit = (
+        _ols_slope_intercept(hub_x_tasks, hub_y_work)
+        if len(hub_x_tasks) >= HUB_OLS_MIN_SAMPLES
+        else None
+    )
 
     # Estimate empirical camp overlap multiplier:
     # For a 2-quest merged camp: total = base * (1 + mult) => mult = (merged / single) - 1
@@ -578,24 +612,33 @@ def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
     terrain = extract_terrain_features(sessions, map_meta)
 
     return {
+        "schema_version_min": min_schema_version,
+        "accepted_dbs": accepted_dbs,
+        "skipped_legacy_dbs": skipped_legacy_dbs,
         "sessions": len(sessions),
         "map_meta": map_meta,
         "quest_meta": quest_meta,
         "travel": {
             "tortuosity_all": _summary(tortuosity_all),
             "tortuosity_by_map": {str(m): _summary(v) for m, v in sorted(tortuosity_by_map.items())},
+            "moving_unmounted_yds_per_sec": _summary(moving_speed_unmounted),
             "effective_unmounted_yds_per_sec": _summary(eff_speed_unmounted),
             "high_tortuosity_legs": sorted(high_tortuosity_legs, key=lambda x: -x["ratio"])[:20],
         },
         "work": {
             "hub_work_sec": _summary(hub_work_all),
             "hub_ols_fit": (
-                {"HUB_VISIT_OVERHEAD_SEC": round(max(0.0, hub_fit[0]), 2), "WORK_TIME_NPC": round(max(0.0, hub_fit[1]), 2)}
+                {
+                    "n": len(hub_x_tasks),
+                    "HUB_VISIT_OVERHEAD_SEC": round(max(0.0, hub_fit[0]), 2),
+                    "WORK_TIME_NPC": round(max(0.0, hub_fit[1]), 2),
+                }
                 if hub_fit
                 else None
             ),
             "camp_single_work_sec": _summary(camp_single_work),
             "camp_merged_work_sec": _summary(camp_merged_work),
+            "camp_merged_per_quest_sec": _summary(camp_merged_per_quest),
             "estimated_CAMP_OVERLAP_WORK_MULT": est_overlap_mult,
         },
         "xp": {
@@ -637,10 +680,18 @@ def analyze_telemetry(databases: list[dict[str, Any]]) -> dict[str, Any]:
 
 def print_report(result: dict[str, Any]) -> None:
     print(f"=== ForeverGuide Telemetry Calibration Report ({result['sessions']} session(s)) ===\n")
+    skipped_legacy = result.get("skipped_legacy_dbs") or 0
+    if skipped_legacy > 0:
+        print(
+            f"  [Note] Skipped {skipped_legacy} legacy SavedVariables file(s) with "
+            f"schemaVersion < {result.get('schema_version_min', MIN_SCHEMA_VERSION)} "
+            f"(pass --include-legacy to inspect pre-migration data).\n"
+        )
 
     print("-- Travel & Terrain --")
     tr = result["travel"]
     t_all = tr["tortuosity_all"]
+    mspd = tr.get("moving_unmounted_yds_per_sec")
     spd = tr["effective_unmounted_yds_per_sec"]
     print(
         f"  Tortuosity (path/euclid): {t_all['median']}x median / {t_all['p90']}x p90 (n={t_all['n']}) "
@@ -649,10 +700,15 @@ def print_report(result: dict[str, Any]) -> None:
         else "  Tortuosity: no samples yet"
     )
     print(
-        f"  Effective unmounted speed: {spd['median']} yd/s median (n={spd['n']}) "
+        f"  Moving unmounted speed (GetUnitSpeed): {mspd['median']} yd/s median (n={mspd['n']}) "
         f"[current RUN_SPEED_YDS_PER_SEC={COMPILER_DEFAULTS['RUN_SPEED_YDS_PER_SEC']}]"
+        if mspd
+        else "  Moving unmounted speed: no samples yet"
+    )
+    print(
+        f"  Effective Euclidean speed (combat-free): {spd['median']} yd/s median (n={spd['n']})"
         if spd
-        else "  Effective unmounted speed: no samples yet"
+        else "  Effective Euclidean speed: no samples yet"
     )
     if tr["high_tortuosity_legs"]:
         print("  Top obstacle/detour legs (ratio >= 1.35x):")
@@ -664,12 +720,12 @@ def print_report(result: dict[str, Any]) -> None:
     if wk["hub_ols_fit"]:
         fit = wk["hub_ols_fit"]
         print(
-            f"  Hub fit: overhead={fit['HUB_VISIT_OVERHEAD_SEC']}s [cur {COMPILER_DEFAULTS['HUB_VISIT_OVERHEAD_SEC']}s], "
+            f"  Hub fit (n={fit['n']}): overhead={fit['HUB_VISIT_OVERHEAD_SEC']}s [cur {COMPILER_DEFAULTS['HUB_VISIT_OVERHEAD_SEC']}s], "
             f"per-task={fit['WORK_TIME_NPC']}s [cur {COMPILER_DEFAULTS['WORK_TIME_NPC']}s]"
         )
     elif wk["hub_work_sec"]:
         h = wk["hub_work_sec"]
-        print(f"  Hub work: median={h['median']}s, mean={h['mean']}s (n={h['n']})")
+        print(f"  Hub work: median={h['median']}s, mean={h['mean']}s (n={h['n']}; need n>={HUB_OLS_MIN_SAMPLES} for OLS fit)")
     cs = wk["camp_single_work_sec"]
     cm = wk["camp_merged_work_sec"]
     if cs:
@@ -724,10 +780,16 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Analyze ForeverGuide SavedVariables telemetry.")
     parser.add_argument("files", nargs="+", type=Path, help="Path(s) to ForeverGuide.lua SavedVariables file(s).")
     parser.add_argument("--export-json", type=Path, default=None, help="Optional path to write full JSON summary.")
+    parser.add_argument(
+        "--include-legacy",
+        action="store_true",
+        help=f"Include legacy telemetry with schemaVersion < {MIN_SCHEMA_VERSION}.",
+    )
     args = parser.parse_args()
 
     dbs = [load_saved_variables(p) for p in args.files]
-    result = analyze_telemetry(dbs)
+    min_ver = 0 if args.include_legacy else MIN_SCHEMA_VERSION
+    result = analyze_telemetry(dbs, min_schema_version=min_ver)
     print_report(result)
 
     if args.export_json is not None:
