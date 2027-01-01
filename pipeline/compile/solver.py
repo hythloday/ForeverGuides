@@ -1,0 +1,902 @@
+#!/usr/bin/env python3
+"""Deterministic Sequential Ordering Problem (SOP) solver for WoW zone routing.
+
+Optimizes a precedence-feasible permutation of QuestGraph event nodes to minimize:
+  total_cost = travel_time + merged_work_time + hub_visit_overhead + level_penalty + log_penalty
+
+All terms are expressed in seconds.
+Uses multi-start topological construction + multi-neighborhood local search
+(1-opt relocate, logical-stop Or-opt, precedence-feasible 2-opt) + deterministic ILS.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass
+
+from graph import (
+    DEATH_SKIP_MAX_LEVEL,
+    DEATH_SKIP_MIN_SAVINGS_SEC,
+    QuestGraph,
+    zone_transit_time,
+)
+
+# Classic / Forever 1..60 XP-to-next-level curve
+XP_TO_LEVEL: dict[int, int] = {
+    1: 400, 2: 900, 3: 1400, 4: 2100, 5: 2800, 6: 3600, 7: 4500, 8: 5400,
+    9: 6500, 10: 7600, 11: 8800, 12: 10100, 13: 11400, 14: 12900, 15: 14400,
+    16: 16000, 17: 17700, 18: 19400, 19: 21300, 20: 23200, 21: 25200,
+    22: 27300, 23: 29400, 24: 31700, 25: 34000, 26: 36400, 27: 38900,
+    28: 41400, 29: 44300, 30: 47400, 31: 50800, 32: 54500, 33: 58600,
+    34: 62800, 35: 67100, 36: 71600, 37: 76100, 38: 80800, 39: 85700,
+    40: 90700, 41: 95800, 42: 101000, 43: 106300, 44: 111800, 45: 117500,
+    46: 123200, 47: 129100, 48: 135100, 49: 141200, 50: 147500, 51: 153900,
+    52: 160400, 53: 167100, 54: 173900, 55: 180800, 56: 187900, 57: 195000,
+    58: 202300, 59: 209800,
+}
+
+# Cost parameters (all in seconds)
+HUB_VISIT_OVERHEAD_SEC = 10.0     # Fixed overhead per distinct hub stop (encourages batching)
+CAMP_OVERLAP_WORK_MULT = 0.35     # Overlapping camp pays 35% of work_time (65% synergy savings)
+REQ_LEVEL_PENALTY_SEC = 400.0     # Per level below (req_level - 1) on accept
+CAMP_DIFFICULTY_PENALTY_SEC = 55.0  # Per level above (sim_level + 2) on camp
+QUEST_LOG_CAP = 20
+QUEST_LOG_PENALTY_SEC = 500.0     # Per quest over cap
+
+
+@dataclass(frozen=True)
+class TourMetrics:
+    total_cost: float
+    travel_sec: float
+    travel_yards: float
+    work_sec: float
+    hub_visits: int
+    merged_camp_steps: int
+    death_skips: int
+    level_penalty: float
+    log_penalty: float
+    final_level: int
+
+
+def is_tour_feasible(graph: QuestGraph, tour: list[int]) -> bool:
+    """Verify tour is a permutation of 0..N-1 satisfying all AND and OR precedence edges."""
+    n = len(graph.nodes)
+    if len(tour) != n:
+        return False
+    pos = [-1] * n
+    for i, u in enumerate(tour):
+        if u < 0 or u >= n or pos[u] != -1:
+            return False
+        pos[u] = i
+    for v in range(n):
+        pv = pos[v]
+        for p in graph.preds[v]:
+            if pos[p] >= pv:
+                return False
+        for grp in graph.or_preds[v]:
+            if not any(pos[p] < pv for p in grp):
+                return False
+    return True
+
+
+def evaluate_tour(
+    graph: QuestGraph,
+    tour: list[int],
+    start_level: int,
+    start_map_id: int | None = None,
+) -> TourMetrics:
+    """Evaluate a precedence-feasible tour in a single O(N) pass."""
+    nodes = graph.nodes
+    travel_mat = graph.travel_time
+    yard_mat = graph.yard_dist
+    overlaps = graph.camp_overlap
+    ds_gy = graph.death_skip_gy
+    ds_time = graph.death_skip_time
+    ds_yards = graph.death_skip_yards
+    has_gy = bool(graph.graveyards)
+    last_combat_pos = -1
+    if has_gy:
+        for k in range(len(tour) - 1, -1, -1):
+            if nodes[tour[k]].hub_id is None:
+                last_combat_pos = k
+                break
+
+    travel_sec = 0.0
+    if start_map_id is not None and tour and nodes[tour[0]].map_id != start_map_id:
+        travel_sec += zone_transit_time(start_map_id, nodes[tour[0]].map_id)
+    travel_yards = 0.0
+    work_sec = 0.0
+    hub_visits = 0
+    merged_camp_steps = 0
+    death_skips = 0
+    level_penalty = 0.0
+    log_penalty = 0.0
+
+    sim_level = start_level
+    sim_xp = 0
+    active_quests = 0
+
+    prev_idx = -1
+    cur_hub: int | None = None
+    cur_camp_group: list[int] = []
+
+    for idx, u in enumerate(tour):
+        nd = nodes[u]
+
+        # 1. Travel & grouping (hubs and overlapping camps)
+        if nd.hub_id is not None:
+            if len(cur_camp_group) > 1:
+                merged_camp_steps += 1
+            cur_camp_group = []
+
+            if cur_hub != nd.hub_id:
+                hub_visits += 1
+                if prev_idx != -1:
+                    walk_t = travel_mat[prev_idx][u]
+                    if (
+                        has_gy
+                        and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
+                        and ds_gy[prev_idx] != -1
+                        and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
+                    ):
+                        travel_sec += ds_time[prev_idx][u]
+                        travel_yards += ds_yards[prev_idx][u]
+                        death_skips += 1
+                    else:
+                        travel_sec += walk_t
+                        travel_yards += yard_mat[prev_idx][u]
+                cur_hub = nd.hub_id
+            work_sec += nd.work_time
+        else:
+            cur_hub = None
+            # Check if this camp/item_accept overlaps the current consecutive camp group
+            if cur_camp_group and any(u in overlaps[m] for m in cur_camp_group):
+                cur_camp_group.append(u)
+                # Overlapping camp: zero extra travel, discounted combat time
+                work_sec += nd.work_time * CAMP_OVERLAP_WORK_MULT
+            else:
+                if len(cur_camp_group) > 1:
+                    merged_camp_steps += 1
+                cur_camp_group = [u]
+                if prev_idx != -1:
+                    walk_t = travel_mat[prev_idx][u]
+                    if (
+                        has_gy
+                        and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
+                        and ds_gy[prev_idx] != -1
+                        and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
+                    ):
+                        travel_sec += ds_time[prev_idx][u]
+                        travel_yards += ds_yards[prev_idx][u]
+                        death_skips += 1
+                    else:
+                        travel_sec += walk_t
+                        travel_yards += yard_mat[prev_idx][u]
+                work_sec += nd.work_time
+
+        prev_idx = u
+
+        # 2. Level & quest-log state simulation
+        if nd.kind in ("accept", "item_accept"):
+            if nd.req_level > sim_level + 1:
+                level_penalty += (nd.req_level - sim_level - 1) * REQ_LEVEL_PENALTY_SEC
+            if nd.quest_level > sim_level + 3:
+                level_penalty += (nd.quest_level - sim_level - 3) * (CAMP_DIFFICULTY_PENALTY_SEC * 0.5)
+        elif nd.kind == "camp":
+            if nd.quest_level > sim_level + 2:
+                level_penalty += (nd.quest_level - sim_level - 2) * CAMP_DIFFICULTY_PENALTY_SEC
+
+        active_quests += nd.log_delta
+        if active_quests > QUEST_LOG_CAP:
+            log_penalty += (active_quests - QUEST_LOG_CAP) * QUEST_LOG_PENALTY_SEC
+
+        if nd.xp > 0:
+            sim_xp += int(nd.xp * 1.35)
+            while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
+                sim_xp -= XP_TO_LEVEL[sim_level]
+                sim_level += 1
+
+    if len(cur_camp_group) > 1:
+        merged_camp_steps += 1
+
+    total_cost = (
+        travel_sec
+        + work_sec
+        + hub_visits * HUB_VISIT_OVERHEAD_SEC
+        + level_penalty
+        + log_penalty
+    )
+    return TourMetrics(
+        total_cost=total_cost,
+        travel_sec=travel_sec,
+        travel_yards=travel_yards,
+        work_sec=work_sec,
+        hub_visits=hub_visits,
+        merged_camp_steps=merged_camp_steps,
+        death_skips=death_skips,
+        level_penalty=level_penalty,
+        log_penalty=log_penalty,
+        final_level=sim_level,
+    )
+
+
+def _fast_cost(
+    graph: QuestGraph,
+    tour: list[int],
+    start_level: int,
+    start_map_id: int | None = None,
+) -> float:
+    """Fast scalar cost evaluation (inlined hot path for local search)."""
+    nodes = graph.nodes
+    travel_mat = graph.travel_time
+    overlaps = graph.camp_overlap
+    ds_gy = graph.death_skip_gy
+    ds_time = graph.death_skip_time
+    has_gy = bool(graph.graveyards)
+    last_combat_pos = -1
+    if has_gy:
+        for k in range(len(tour) - 1, -1, -1):
+            if nodes[tour[k]].hub_id is None:
+                last_combat_pos = k
+                break
+
+    travel_sec = 0.0
+    if start_map_id is not None and tour and nodes[tour[0]].map_id != start_map_id:
+        travel_sec += zone_transit_time(start_map_id, nodes[tour[0]].map_id)
+    work_sec = 0.0
+    hub_visits = 0
+    penalty = 0.0
+
+    sim_level = start_level
+    sim_xp = 0
+    active_quests = 0
+
+    prev_idx = -1
+    cur_hub: int | None = None
+    cur_camp_group: list[int] = []
+
+    for idx, u in enumerate(tour):
+        nd = nodes[u]
+        nhub = nd.hub_id
+        if nhub is not None:
+            if cur_camp_group:
+                cur_camp_group = []
+            if cur_hub != nhub:
+                hub_visits += 1
+                if prev_idx != -1:
+                    walk_t = travel_mat[prev_idx][u]
+                    if (
+                        has_gy
+                        and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
+                        and ds_gy[prev_idx] != -1
+                        and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
+                    ):
+                        travel_sec += ds_time[prev_idx][u]
+                    else:
+                        travel_sec += walk_t
+                cur_hub = nhub
+            work_sec += nd.work_time
+        else:
+            cur_hub = None
+            if cur_camp_group:
+                ov_u = overlaps[u]
+                merged = False
+                for m in cur_camp_group:
+                    if m in ov_u:
+                        merged = True
+                        break
+                if merged:
+                    cur_camp_group.append(u)
+                    work_sec += nd.work_time * CAMP_OVERLAP_WORK_MULT
+                else:
+                    cur_camp_group = [u]
+                    if prev_idx != -1:
+                        walk_t = travel_mat[prev_idx][u]
+                        if (
+                            has_gy
+                            and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
+                            and ds_gy[prev_idx] != -1
+                            and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
+                        ):
+                            travel_sec += ds_time[prev_idx][u]
+                        else:
+                            travel_sec += walk_t
+                    work_sec += nd.work_time
+            else:
+                cur_camp_group = [u]
+                if prev_idx != -1:
+                    walk_t = travel_mat[prev_idx][u]
+                    if (
+                        has_gy
+                        and (sim_level <= DEATH_SKIP_MAX_LEVEL or idx > last_combat_pos)
+                        and ds_gy[prev_idx] != -1
+                        and ds_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < walk_t
+                    ):
+                        travel_sec += ds_time[prev_idx][u]
+                    else:
+                        travel_sec += walk_t
+                work_sec += nd.work_time
+
+        prev_idx = u
+
+        kind = nd.kind
+        if kind == "accept" or kind == "item_accept":
+            if nd.req_level > sim_level + 1:
+                penalty += (nd.req_level - sim_level - 1) * REQ_LEVEL_PENALTY_SEC
+            if nd.quest_level > sim_level + 3:
+                penalty += (nd.quest_level - sim_level - 3) * (CAMP_DIFFICULTY_PENALTY_SEC * 0.5)
+        elif kind == "camp":
+            if nd.quest_level > sim_level + 2:
+                penalty += (nd.quest_level - sim_level - 2) * CAMP_DIFFICULTY_PENALTY_SEC
+
+        active_quests += nd.log_delta
+        if active_quests > QUEST_LOG_CAP:
+            penalty += (active_quests - QUEST_LOG_CAP) * QUEST_LOG_PENALTY_SEC
+
+        xp = nd.xp
+        if xp > 0:
+            sim_xp += int(xp * 1.35)
+            while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
+                sim_xp -= XP_TO_LEVEL[sim_level]
+                sim_level += 1
+
+    return travel_sec + work_sec + hub_visits * HUB_VISIT_OVERHEAD_SEC + penalty
+
+
+def partition_logical_stops(graph: QuestGraph, tour: list[int]) -> list[tuple[int, int]]:
+    """Partition tour into contiguous logical stop ranges (start_idx, end_idx inclusive).
+
+    A logical stop is either:
+      - a maximal consecutive run of events in the same hub_id, or
+      - a maximal consecutive run of overlapping camp/item_accept events.
+    """
+    n = len(tour)
+    if n == 0:
+        return []
+    nodes = graph.nodes
+    overlaps = graph.camp_overlap
+    stops: list[tuple[int, int]] = []
+
+    i = 0
+    while i < n:
+        nd = nodes[tour[i]]
+        if nd.hub_id is not None:
+            hub = nd.hub_id
+            j = i + 1
+            while j < n and nodes[tour[j]].hub_id == hub:
+                j += 1
+            stops.append((i, j - 1))
+            i = j
+        else:
+            group = [tour[i]]
+            j = i + 1
+            while j < n and nodes[tour[j]].hub_id is None:
+                cand = tour[j]
+                if any(cand in overlaps[m] for m in group):
+                    group.append(cand)
+                    j += 1
+                else:
+                    break
+            stops.append((i, j - 1))
+            i = j
+    return stops
+
+
+def _block_feasible_bounds(
+    graph: QuestGraph,
+    pos: list[int],
+    block: list[int],
+    n: int,
+) -> tuple[int, int]:
+    """Compute (min_insert_idx, max_insert_idx) in the reduced list (with block removed).
+
+    Inserting `block` at any index `ins` in [min_insert_idx, max_insert_idx] of `rest`
+    (where `rest` has length n - len(block)) is guaranteed precedence-feasible.
+    """
+    block_set = set(block)
+    block_len = len(block)
+
+    # First compute bounds in original index coordinates:
+    # All external predecessors must lie strictly before the block (max_pred_pos).
+    # All external successors must lie strictly after the block (min_succ_pos).
+    max_pred = -1
+    min_succ = n
+
+    preds = graph.preds
+    succs = graph.succs
+    or_preds = graph.or_preds
+    or_succs = graph.or_succs
+
+    for u in block:
+        for p in preds[u]:
+            if p not in block_set:
+                pp = pos[p]
+                if pp > max_pred:
+                    max_pred = pp
+        for s in succs[u]:
+            if s not in block_set:
+                ps = pos[s]
+                if ps < min_succ:
+                    min_succ = ps
+
+        # Handle OR-predecessors of u
+        for grp in or_preds[u]:
+            # If any member of grp is already inside block before u, that satisfies it;
+            # otherwise we need at least one external member of grp before block.
+            u_in_block = block.index(u)
+            internal_ok = any(p in block_set and block.index(p) < u_in_block for p in grp)
+            if not internal_ok:
+                ext_positions = [pos[p] for p in grp if p not in block_set]
+                if ext_positions:
+                    earliest = min(ext_positions)
+                    if earliest > max_pred:
+                        max_pred = earliest
+
+        # Handle OR-successors where u is in grp
+        for dep, grp in or_succs[u]:
+            if dep in block_set:
+                continue
+            # If another member of grp outside block is already before dep, u is free to move past dep
+            other_ok = any(p not in block_set and pos[p] < pos[dep] for p in grp)
+            if not other_ok:
+                ps = pos[dep]
+                if ps < min_succ:
+                    min_succ = ps
+
+    # Convert original-index bounds (max_pred, min_succ) into insertion indices in `rest`.
+    # Block currently occupies [b_start, b_end] where b_end = b_start + block_len - 1.
+    b_start = pos[block[0]]
+    b_end = b_start + block_len - 1
+
+    # Element at original index k maps to reduced index:
+    #   k              if k < b_start
+    #   k - block_len  if k > b_end
+    if max_pred < 0:
+        min_ins = 0
+    elif max_pred < b_start:
+        min_ins = max_pred + 1
+    else:
+        min_ins = max_pred - block_len + 1
+
+    if min_succ >= n:
+        max_ins = n - block_len
+    elif min_succ < b_start:
+        max_ins = min_succ
+    else:
+        max_ins = min_succ - block_len
+
+    return min_ins, max_ins
+
+
+def _can_reverse_segment(graph: QuestGraph, tour: list[int], pos: list[int], i: int, j: int) -> bool:
+    """True iff reversing tour[i..j] preserves all AND and OR precedence constraints."""
+    seg_set = set(tour[i : j + 1])
+    preds = graph.preds
+    or_preds = graph.or_preds
+    for k in range(i, j + 1):
+        u = tour[k]
+        # Any hard predecessor inside seg_set would be inverted by reversal
+        if preds[u] & seg_set:
+            return False
+        # Any OR-predecessor group that has NO member strictly before i would be broken if reversed
+        for grp in or_preds[u]:
+            if not any(pos[p] < i for p in grp):
+                return False
+    return True
+
+
+def construct_initial_tour(
+    graph: QuestGraph,
+    start_level: int,
+    start_hub_id: int | None = None,
+) -> list[int]:
+    """Build a deterministic precedence-feasible initial tour via nearest-neighbor heuristic."""
+    n = len(graph.nodes)
+    if n == 0:
+        return []
+    nodes = graph.nodes
+    preds = graph.preds
+    succs = graph.succs
+    or_preds = graph.or_preds
+    travel_mat = graph.travel_time
+    overlaps = graph.camp_overlap
+
+    in_deg = [len(preds[i]) for i in range(n)]
+    done = [False] * n
+
+    def is_ready(u: int) -> bool:
+        if done[u] or in_deg[u] > 0:
+            return False
+        for grp in or_preds[u]:
+            if not any(done[p] for p in grp):
+                return False
+        return True
+
+    tour: list[int] = []
+    camp_counts: dict[int, int] = {}
+    for nd in nodes:
+        if nd.kind == "camp":
+            camp_counts[nd.quest_id] = camp_counts.get(nd.quest_id, 0) + 1
+    sim_level = start_level
+    sim_xp = 0
+    prev_idx = -1
+    cur_hub: int | None = None
+    cur_camp_group: list[int] = []
+
+    for step in range(n):
+        avail = [u for u in range(n) if is_ready(u)]
+        if not avail:
+            # Should never happen on a DAG
+            remaining = [u for u in range(n) if not done[u]]
+            avail = remaining[:1]
+
+        if step == 0 and start_hub_id is not None:
+            hub_avail = [u for u in avail if nodes[u].hub_id == start_hub_id]
+            if hub_avail:
+                avail = hub_avail
+
+        best_u = avail[0]
+        best_score = float("inf")
+        for u in avail:
+            nd = nodes[u]
+            if prev_idx == -1:
+                # Prefer starting at low-level quests
+                score = nd.quest_level * 15.0 + nd.req_level * 10.0 + u * 1e-4
+            else:
+                if nd.hub_id is not None and nd.hub_id == cur_hub:
+                    t_cost = -50.0  # Strongly sweep current hub
+                elif nd.hub_id is None and cur_camp_group and any(u in overlaps[m] for m in cur_camp_group):
+                    t_cost = -30.0  # Strongly merge overlapping camp
+                else:
+                    t_cost = travel_mat[prev_idx][u]
+                    if (
+                        graph.graveyards
+                        and sim_level <= DEATH_SKIP_MAX_LEVEL
+                        and graph.death_skip_gy[prev_idx] != -1
+                        and graph.death_skip_time[prev_idx][u] + DEATH_SKIP_MIN_SAVINGS_SEC < t_cost
+                    ):
+                        t_cost = graph.death_skip_time[prev_idx][u]
+                    if nd.hub_id is not None:
+                        t_cost += HUB_VISIT_OVERHEAD_SEC
+
+                lvl_pen = 0.0
+                if nd.kind in ("accept", "item_accept"):
+                    if nd.req_level > sim_level + 1:
+                        lvl_pen += (nd.req_level - sim_level - 1) * REQ_LEVEL_PENALTY_SEC
+                    if nd.quest_level > sim_level + 3:
+                        lvl_pen += (nd.quest_level - sim_level - 3) * (CAMP_DIFFICULTY_PENALTY_SEC * 0.5)
+                    # Lookahead: account for upcoming camp difficulty so greedy construction
+                    # prefers switching zones over accepting orange/red multi-camp quests.
+                    cc = camp_counts.get(nd.quest_id, 0)
+                    if cc > 0 and nd.quest_level > sim_level + 2:
+                        lvl_pen += cc * (nd.quest_level - sim_level - 2) * CAMP_DIFFICULTY_PENALTY_SEC
+                elif nd.kind == "camp":
+                    if nd.quest_level > sim_level + 2:
+                        lvl_pen += (nd.quest_level - sim_level - 2) * CAMP_DIFFICULTY_PENALTY_SEC
+
+                # Slight preference for turnins over accepts when tied
+                kind_bias = -2.0 if nd.kind == "turnin" else (0.0 if nd.kind == "vendor" else 1.0)
+                score = t_cost + lvl_pen + kind_bias + u * 1e-6
+
+            if score < best_score:
+                best_score = score
+                best_u = u
+
+        tour.append(best_u)
+        done[best_u] = True
+        for s in succs[best_u]:
+            in_deg[s] -= 1
+
+        nd = nodes[best_u]
+        if nd.hub_id is not None:
+            cur_hub = nd.hub_id
+            cur_camp_group = []
+        else:
+            cur_hub = None
+            if cur_camp_group and any(best_u in overlaps[m] for m in cur_camp_group):
+                cur_camp_group.append(best_u)
+            else:
+                cur_camp_group = [best_u]
+        prev_idx = best_u
+
+        if nd.xp > 0:
+            sim_xp += int(nd.xp * 1.35)
+            while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
+                sim_xp -= XP_TO_LEVEL[sim_level]
+                sim_level += 1
+
+    return tour
+
+
+def local_search(
+    graph: QuestGraph,
+    tour: list[int],
+    start_level: int,
+    max_rounds: int = 30,
+    start_map_id: int | None = None,
+) -> tuple[list[int], float]:
+    """Deterministic multi-neighborhood local search (Or-opt stops, 1-opt, 2-opt)."""
+    n = len(tour)
+    best_tour = list(tour)
+    best_cost = _fast_cost(graph, best_tour, start_level, start_map_id)
+    if n <= 2:
+        return best_tour, best_cost
+
+    eps = 1e-6
+
+    for _ in range(max_rounds):
+        improved = False
+
+        # --- Neighborhood 1: Logical-stop block relocate (Or-opt on hubs & merged camps) ---
+        stops = partition_logical_stops(graph, best_tour)
+        pos = [0] * n
+        for idx, u in enumerate(best_tour):
+            pos[u] = idx
+
+        # Try moving single logical stops (and pairs of adjacent stops) to stop boundaries
+        stop_improved = False
+        for block_span in (1, 2):
+            if len(stops) <= block_span:
+                continue
+            for si in range(len(stops) - block_span + 1):
+                b_start = stops[si][0]
+                b_end = stops[si + block_span - 1][1]
+                block = best_tour[b_start : b_end + 1]
+                b_len = len(block)
+                min_ins, max_ins = _block_feasible_bounds(graph, pos, block, n)
+                if min_ins >= max_ins:
+                    continue
+
+                rest = best_tour[:b_start] + best_tour[b_end + 1 :]
+                # Candidate insertion points: boundaries of remaining logical stops within [min_ins, max_ins]
+                cand_ins: set[int] = {min_ins, max_ins}
+                for sj, (st_a, st_b) in enumerate(stops):
+                    if si <= sj < si + block_span:
+                        continue
+                    # Map st_a and st_b+1 into `rest` coordinates
+                    ra = st_a if st_a < b_start else st_a - b_len
+                    rb = (st_b + 1) if st_b < b_start else (st_b + 1) - b_len
+                    if min_ins <= ra <= max_ins:
+                        cand_ins.add(ra)
+                    if min_ins <= rb <= max_ins:
+                        cand_ins.add(rb)
+                cand_ins.discard(b_start)
+
+                best_ins = -1
+                best_ins_cost = best_cost - eps
+                for ins in sorted(cand_ins):
+                    cand = rest[:ins] + block + rest[ins:]
+                    c = _fast_cost(graph, cand, start_level, start_map_id)
+                    if c < best_ins_cost:
+                        best_ins_cost = c
+                        best_ins = ins
+
+                if best_ins != -1:
+                    best_tour = rest[:best_ins] + block + rest[best_ins:]
+                    best_cost = best_ins_cost
+                    improved = True
+                    stop_improved = True
+                    break
+            if stop_improved:
+                break
+
+        if stop_improved:
+            continue
+
+        # --- Neighborhood 2: Precedence-feasible 2-opt (stop-level & node-level reversals) ---
+        pos = [0] * n
+        for idx, u in enumerate(best_tour):
+            pos[u] = idx
+        stops = partition_logical_stops(graph, best_tour)
+
+        two_opt_improved = False
+        # Stop-level 2-opt: reverse a sequence of whole logical stops (preserving internal stop order!)
+        num_stops = len(stops)
+        for sa in range(num_stops - 1):
+            for sb in range(sa + 1, num_stops):
+                i = stops[sa][0]
+                j = stops[sb][1]
+                # Check that reversing the order of stops [sa..sb] doesn't invert any cross-stop precedence edge
+                stop_slices = [best_tour[stops[k][0] : stops[k][1] + 1] for k in range(sa, sb + 1)]
+                # Only need to check if any node in stop_slices[y] has a predecessor in stop_slices[x] for x < y
+                if _can_reverse_stop_slices(graph, stop_slices, pos, i):
+                    rev_mid: list[int] = []
+                    for sl in reversed(stop_slices):
+                        rev_mid.extend(sl)
+                    cand = best_tour[:i] + rev_mid + best_tour[j + 1 :]
+                    c = _fast_cost(graph, cand, start_level, start_map_id)
+                    if c < best_cost - eps:
+                        best_tour = cand
+                        best_cost = c
+                        improved = True
+                        two_opt_improved = True
+                        break
+            if two_opt_improved:
+                break
+
+        if two_opt_improved:
+            continue
+
+        # --- Neighborhood 3: Single-node Relocate (1-opt: hub coalescing & camp merging) ---
+        pos = [0] * n
+        for idx, u in enumerate(best_tour):
+            pos[u] = idx
+        stops = partition_logical_stops(graph, best_tour)
+        nodes = graph.nodes
+        overlaps = graph.camp_overlap
+
+        node_improved = False
+        for u_idx in range(n):
+            u = best_tour[u_idx]
+            min_ins, max_ins = _block_feasible_bounds(graph, pos, [u], n)
+            if min_ins >= max_ins:
+                continue
+
+            rest = best_tour[:u_idx] + best_tour[u_idx + 1 :]
+            nd = nodes[u]
+
+            # Smart candidate insertion points:
+            # - If hub node: every stop boundary + inside every other visit of the same hub
+            # - If camp node: next to every overlapping camp + every stop boundary
+            cand_ins = {min_ins, max_ins}
+            if nd.hub_id is not None:
+                for st_a, st_b in stops:
+                    if nodes[best_tour[st_a]].hub_id == nd.hub_id:
+                        ra = st_a if st_a < u_idx else st_a - 1
+                        rb = (st_b + 1) if st_b < u_idx else st_b
+                        if min_ins <= ra <= max_ins:
+                            cand_ins.add(ra)
+                        if min_ins <= rb <= max_ins:
+                            cand_ins.add(rb)
+            else:
+                for ov in overlaps[u]:
+                    ov_p = pos[ov]
+                    ra = ov_p if ov_p < u_idx else ov_p - 1
+                    rb = ra + 1
+                    if min_ins <= ra <= max_ins:
+                        cand_ins.add(ra)
+                    if min_ins <= rb <= max_ins:
+                        cand_ins.add(rb)
+                for st_a, st_b in stops:
+                    ra = st_a if st_a < u_idx else st_a - 1
+                    if min_ins <= ra <= max_ins:
+                        cand_ins.add(ra)
+
+            cand_ins.discard(u_idx)
+
+            best_ins = -1
+            best_ins_cost = best_cost - eps
+            for ins in sorted(cand_ins):
+                cand = rest[:ins] + [u] + rest[ins:]
+                c = _fast_cost(graph, cand, start_level, start_map_id)
+                if c < best_ins_cost:
+                    best_ins_cost = c
+                    best_ins = ins
+
+            if best_ins != -1:
+                best_tour = rest[:best_ins] + [u] + rest[best_ins:]
+                best_cost = best_ins_cost
+                improved = True
+                node_improved = True
+                break
+
+        if not improved:
+            break
+
+    return best_tour, best_cost
+
+
+def _can_reverse_stop_slices(
+    graph: QuestGraph,
+    stop_slices: list[list[int]],
+    pos: list[int],
+    seg_start: int,
+) -> bool:
+    """True iff reversing the order of stop_slices preserves all cross-stop precedence."""
+    preds = graph.preds
+    or_preds = graph.or_preds
+    seen_earlier: set[int] = set()
+    for sl in stop_slices:
+        for u in sl:
+            if preds[u] & seen_earlier:
+                return False
+            for grp in or_preds[u]:
+                if not any(pos[p] < seg_start for p in grp) and any(p in seen_earlier for p in grp):
+                    return False
+        seen_earlier.update(sl)
+    return True
+
+
+def _perturb_tour(
+    graph: QuestGraph,
+    tour: list[int],
+    rng: random.Random,
+    num_moves: int = 3,
+) -> list[int]:
+    """Apply `num_moves` random precedence-feasible logical-stop relocations."""
+    n = len(tour)
+    cur = list(tour)
+    for _ in range(num_moves):
+        stops = partition_logical_stops(graph, cur)
+        if len(stops) <= 2:
+            break
+        pos = [0] * n
+        for idx, u in enumerate(cur):
+            pos[u] = idx
+        si = rng.randrange(len(stops))
+        b_start, b_end = stops[si]
+        block = cur[b_start : b_end + 1]
+        min_ins, max_ins = _block_feasible_bounds(graph, pos, block, n)
+        if min_ins >= max_ins:
+            continue
+        rest = cur[:b_start] + cur[b_end + 1 :]
+        ins = rng.randint(min_ins, max_ins)
+        if ins != b_start:
+            cur = rest[:ins] + block + rest[ins:]
+    return cur
+
+
+def solve_zone_sop(
+    graph: QuestGraph,
+    start_level: int,
+    *,
+    ils_iterations: int = 12,
+    seed: int = 42,
+    start_map_id: int | None = None,
+) -> tuple[list[int], TourMetrics]:
+    """Solve the zone Sequential Ordering Problem deterministically.
+
+    1. Multi-start construction from each distinct low-level starting hub.
+    2. Local search on each start.
+    3. Deterministic Iterated Local Search (ILS) around the best tour.
+    """
+    n = len(graph.nodes)
+    if n == 0:
+        return [], evaluate_tour(graph, [], start_level)
+
+    # Identify candidate starting hubs: hubs with at least one precedence-free accept node
+    root_hub_min_lvl: dict[int, int] = {}
+    for u, nd in enumerate(graph.nodes):
+        if start_map_id is not None and nd.map_id != start_map_id:
+            continue
+        if nd.hub_id is not None and not graph.preds[u] and not graph.or_preds[u]:
+            prev = root_hub_min_lvl.get(nd.hub_id)
+            if prev is None or nd.quest_level < prev:
+                root_hub_min_lvl[nd.hub_id] = nd.quest_level
+
+    candidate_hubs: list[int | None] = [None]
+    if root_hub_min_lvl:
+        min_qlvl = min(root_hub_min_lvl.values())
+        # Try up to 6 lowest-level starting hubs (deterministically sorted)
+        low_hubs = sorted(
+            (lvl, hid) for hid, lvl in root_hub_min_lvl.items() if lvl <= min_qlvl + 4
+        )[:6]
+        candidate_hubs = [hid for _, hid in low_hubs]
+
+    init_rounds = max(30, n // 2)
+    ils_rounds = max(15, n // 6)
+
+    best_tour: list[int] = []
+    best_cost = float("inf")
+
+    for hub_id in candidate_hubs:
+        init = construct_initial_tour(graph, start_level, start_hub_id=hub_id)
+        t, c = local_search(graph, init, start_level, max_rounds=init_rounds, start_map_id=start_map_id)
+        if c < best_cost:
+            best_tour = t
+            best_cost = c
+
+    # Deterministic Iterated Local Search
+    rng = random.Random(seed)
+    for _ in range(ils_iterations):
+        perturbed = _perturb_tour(graph, best_tour, rng, num_moves=3)
+        cand_tour, cand_cost = local_search(
+            graph, perturbed, start_level, max_rounds=ils_rounds, start_map_id=start_map_id
+        )
+        if cand_cost < best_cost - 1e-6:
+            best_tour = cand_tour
+            best_cost = cand_cost
+
+    assert is_tour_feasible(graph, best_tour), "SOP solver produced an infeasible tour!"
+    metrics = evaluate_tour(graph, best_tour, start_level, start_map_id=start_map_id)
+    return best_tour, metrics

@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Effort-phrased arrow label synthesis for WoW: Forever compiled guides.
+
+Converts outcome-oriented quest/objective descriptions (e.g. "Collect Murloc Eye",
+"Complete [Slimy Menace]") into concise, action-oriented effort labels for the
+in-game directional arrow (e.g. "Kill Murlocs", "Loot Milly's Harvest").
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from typing import Iterable
+
+STOP_WORDS = {
+    "the", "of", "a", "an", "and", "in", "on", "at", "to", "for",
+    "young", "elder", "greater", "lesser", "starving", "rabid", "pygmy",
+    "rusty", "black", "gray", "grey", "green", "red", "dark", "vile",
+    "longshore", "highlands", "forest", "timber", "stone", "wild", "feral",
+    "crazed", "insane", "rotten", "rotted", "mindless", "wretched",
+    "juvenile", "pesky", "scrawny", "huge", "large", "small", "ancient",
+    "venom", "web", "minor", "major", "junior", "senior", "diseased", "mangy",
+    "frenzied", "plague", "blood", "shadow", "frost", "fire", "flame",
+    "lost", "ornery", "vicious", "lowlands", "storm", "wind", "rot", "hide",
+}
+
+MULTI_WORD_FAMILIES: tuple[tuple[str, str], ...] = (
+    ("vile fin", "Vile Fin Murlocs"),
+    ("night web", "Night Web Spiders"),
+    ("rot hide", "Rot Hide Gnolls"),
+    ("scarlet", "Scarlet Crusade"),
+    ("shadowvale", "Shadowvale Undead"),
+)
+
+SPECIAL_PLURALS: dict[str, str] = {
+    "forsaken": "Forsaken",
+    "wolf": "Wolves",
+    "skeletal": "Skeletons",
+    "skeleton": "Skeletons",
+    "defias": "Defias",
+    "thief": "Thieves",
+    "harpy": "Harpies",
+    "cirrusfly": "Cirrusflies",
+    "fly": "Flies",
+    "undead": "Undead",
+    "murloc": "Murlocs",
+    "kobold": "Kobolds",
+    "gnoll": "Gnolls",
+    "spider": "Spiders",
+    "boar": "Boars",
+    "ghoul": "Ghouls",
+    "zombie": "Zombies",
+    "vulture": "Vultures",
+    "goretusk": "Goretusks",
+    "fleshripper": "Fleshrippers",
+    "harvest": "Harvest Golems",
+    "riverpaw": "Riverpaw Gnolls",
+    "hippogryph": "Hippogryphs",
+    "ursera": "Ursera",
+    "darkhound": "Darkhounds",
+    "duskbat": "Duskbats",
+    "shriekling": "Shrieklings",
+    "vuldren": "Vuldren",
+    "strider": "Striders",
+    "galestrider": "Galestriders",
+    "raptor": "Raptors",
+    "deviate": "Deviates",
+    "snapjaw": "Snapjaws",
+    "al'aketh": "Al'Aketh",
+    "bandit": "Bandits",
+    "crawler": "Crawlers",
+    "agamand": "Agamand Undead",
+}
+
+USE_OBJECT_SUFFIXES = (
+    "well", "fountain", "lever", "altar", "shrine", "detonator",
+    "console", "brazier", "monument", "statue", "pedestal", "obelisk",
+    "ley line", "formation",
+)
+
+
+def pluralize_family(word: str) -> str:
+    low = word.lower()
+    if low in SPECIAL_PLURALS:
+        return SPECIAL_PLURALS[low]
+    if low.endswith("s"):
+        return word
+    if low.endswith(("sh", "ch", "x", "z")):
+        return word + "es"
+    if low.endswith("y") and len(word) > 2 and low[-2] not in "aeiou":
+        return word[:-1] + "ies"
+    return word + "s"
+
+
+def summarize_npcs(npc_names: Iterable[str], hint: str | None = None) -> str | None:
+    """Summarize one or more NPC names into a concise 'Kill ...' effort phrase."""
+    uniq = list(dict.fromkeys(n.strip() for n in npc_names if n and n.strip()))
+    if not uniq:
+        return None
+    if len(uniq) == 1:
+        return f"Kill {uniq[0]}"
+
+    # Check multi-word / faction prefix families first
+    lower_names = [n.lower() for n in uniq]
+    for prefix, plural in MULTI_WORD_FAMILIES:
+        matches = sum(1 for ln in lower_names if prefix in ln)
+        if matches >= 2 and matches * 2 >= len(uniq):
+            return f"Kill {plural}"
+
+    # Count non-stop-word tokens across distinct NPC names
+    wc: Counter[str] = Counter()
+    orig: dict[str, str] = {}
+    for n in uniq:
+        seen_in_n: set[str] = set()
+        for tok in re.findall(r"[A-Za-z][A-Za-z'-]*", n):
+            low = tok.lower()
+            if low in STOP_WORDS or len(low) <= 2:
+                continue
+            if low not in seen_in_n:
+                seen_in_n.add(low)
+                wc[low] += 1
+                orig.setdefault(low, tok)
+
+    if wc:
+        best_low, cnt = wc.most_common(1)[0]
+        if cnt >= 2 and best_low in SPECIAL_PLURALS:
+            return f"Kill {pluralize_family(orig[best_low])}"
+
+    # Check item/objective hint for a known mob family word (e.g. "Ghoul Fang" -> "Kill Ghouls")
+    if hint:
+        for tok in re.findall(r"[A-Za-z][A-Za-z'-]*", hint):
+            low = tok.lower()
+            if low in SPECIAL_PLURALS:
+                return f"Kill {SPECIAL_PLURALS[low]}"
+
+    if wc:
+        best_low, cnt = wc.most_common(1)[0]
+        if cnt >= 2 and cnt * 2 >= len(uniq):
+            return f"Kill {pluralize_family(orig[best_low])}"
+
+    if len(uniq) == 2:
+        combined = f"Kill {uniq[0]} & {uniq[1]}"
+        if len(combined) <= 34:
+            return combined
+    return f"Kill {uniq[0]}"
+
+
+def _is_use_object(obj_name: str) -> bool:
+    low = obj_name.lower()
+    return any(low.endswith(suf) for suf in USE_OBJECT_SUFFIXES)
+
+
+def make_objective_effort_label(
+    otype: str,
+    raw_label: str,
+    target_npc_names: Iterable[str] = (),
+    target_obj_names: Iterable[str] = (),
+    item_name: str | None = None,
+) -> str:
+    """Build an effort-phrased arrow label for a single quest objective."""
+    npcs = [n for n in target_npc_names if n]
+    objs = list(dict.fromkeys(o for o in target_obj_names if o))
+
+    if otype in ("creature", "killcredit"):
+        if npcs:
+            return summarize_npcs(npcs, hint=raw_label) or raw_label
+        return raw_label
+
+    if otype == "item":
+        if npcs:
+            summary = summarize_npcs(npcs, hint=item_name or raw_label)
+            if summary:
+                return summary
+        if objs:
+            if len(objs) == 1:
+                verb = "Use" if _is_use_object(objs[0]) else "Loot"
+                return f"{verb} {objs[0]}"
+            if item_name:
+                return f"Loot {item_name}"
+            return f"Loot {objs[0]}"
+        if item_name:
+            return f"Loot {item_name}"
+        if raw_label.startswith("Collect "):
+            return "Loot " + raw_label[len("Collect "):]
+        return raw_label
+
+    if otype == "object":
+        if objs:
+            verb = "Use" if _is_use_object(objs[0]) else "Interact with"
+            return f"{verb} {objs[0]}"
+        return raw_label
+
+    return raw_label
+
+
+def make_item_accept_effort_label(
+    item_name: str,
+    drop_npc_names: Iterable[str] = (),
+    drop_obj_names: Iterable[str] = (),
+) -> str:
+    """Build an effort-phrased arrow label for an item-started quest accept."""
+    npcs = [n for n in drop_npc_names if n]
+    if npcs:
+        summary = summarize_npcs(npcs, hint=item_name)
+        if summary:
+            return summary
+    objs = list(dict.fromkeys(o for o in drop_obj_names if o))
+    if objs:
+        return f"Loot {objs[0]}"
+    return f"Loot {item_name}"
+
+
+def combine_effort_labels(labels: Iterable[str]) -> str:
+    """Combine multiple objective effort labels into one concise arrow label."""
+    uniq = list(dict.fromkeys(lbl.strip() for lbl in labels if lbl and lbl.strip()))
+    if not uniq:
+        return ""
+    if len(uniq) == 1:
+        return uniq[0]
+
+    # If all objectives are "Kill <X>", summarize the mob targets together
+    if all(u.startswith("Kill ") for u in uniq):
+        targets = [u[5:] for u in uniq]
+        summary = summarize_npcs(targets)
+        if summary:
+            return summary
+
+    if len(uniq) == 2:
+        joined = f"{uniq[0]} & {uniq[1]}"
+        if len(joined) <= 38:
+            return joined
+        return f"{uniq[0]} (+1)"
+
+    first_two = f"{uniq[0]}, {uniq[1]}"
+    if len(first_two) <= 32:
+        return f"{first_two} (+{len(uniq) - 2})"
+    return f"{uniq[0]} (+{len(uniq) - 1})"

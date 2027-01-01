@@ -1,0 +1,28 @@
+## Interface: 16001
+## Title: ForeverGuide
+## Notes: Lightweight compiled levelling guide & directional arrow for WoW: Forever
+## Author: ForeverGuide
+## Version: 0.1.0
+## SavedVariablesPerCharacter: ForeverGuideCharDB
+
+Core.lua
+Engine.lua
+AutoAccept.lua
+Arrow.lua
+UI.lua
+Debug.lua
+
+# Compiled Guides
+Guides\alliance_elwynn_01_12.lua
+Guides\alliance_zephras_01_12.lua
+Guides\alliance_westfall_10_20.lua
+Guides\alliance_duskwood_18_30.lua
+Guides\alliance_duskwood_18_30_ah.lua
+Guides\alliance_dungeon_the_deadmines.lua
+Guides\horde_tirisfal_01_12.lua
+Guides\horde_dungeon_wailing_caverns.lua
+Guides\alliance_gnome_warlock_01_15_p1_dun_morogh.lua
+Guides\alliance_gnome_warlock_01_15_p2_loch_modan.lua
+Guides\alliance_gnome_warlock_01_15_p3_ironforge.lua
+Guides\alliance_gnome_warlock_01_15_p4_loch_modan.lua
+Guides\alliance_gnome_warlock_hall_of_thanes.lua

@@ -1,0 +1,454 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wow-levelling-guide.local/specs/guide-schema.json",
+  "title": "WoW Forever Compiled Guide IR",
+  "description": "Intermediate representation for a compiled World of Warcraft: Forever levelling guide, emitted to Lua for the in-game addon.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "id",
+    "title",
+    "faction",
+    "minLevel",
+    "maxLevel",
+    "meta",
+    "steps"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "integer",
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9_]+$",
+      "description": "Unique stable guide identifier (e.g. alliance_elwynn_01_12)."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Display title shown in the guide selector."
+    },
+    "faction": {
+      "type": "string",
+      "enum": ["Alliance", "Horde", "Both"]
+    },
+    "races": {
+      "type": ["array", "null"],
+      "items": { "$ref": "#/$defs/race" },
+      "uniqueItems": true,
+      "description": "Allowed races for this guide; null or omitted means all races of the faction."
+    },
+    "classes": {
+      "type": ["array", "null"],
+      "items": { "$ref": "#/$defs/class" },
+      "uniqueItems": true,
+      "description": "Allowed classes for this guide; null or omitted means all classes."
+    },
+    "minLevel": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60
+    },
+    "maxLevel": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 60
+    },
+    "nextGuide": {
+      "type": ["string", "null"],
+      "pattern": "^[a-z0-9_]+$",
+      "description": "ID of the recommended next guide segment to chain into."
+    },
+    "meta": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["gameBuild", "compiledAt"],
+      "properties": {
+        "gameBuild": {
+          "type": "string",
+          "description": "Target WoW: Forever client build (e.g. 1.60.1)."
+        },
+        "interfaceVersion": {
+          "type": "integer",
+          "default": 16001
+        },
+        "questieDbCommit": {
+          "type": "string"
+        },
+        "compiledAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "steps": {
+      "type": "array",
+      "minItems": 1,
+      "items": { "$ref": "#/$defs/step" }
+    }
+  },
+  "$defs": {
+    "race": {
+      "type": "string",
+      "enum": [
+        "Human",
+        "Dwarf",
+        "NightElf",
+        "Gnome",
+        "Orc",
+        "Undead",
+        "Tauren",
+        "Troll",
+        "Skyborne"
+      ]
+    },
+    "class": {
+      "type": "string",
+      "enum": [
+        "Warrior",
+        "Paladin",
+        "Hunter",
+        "Rogue",
+        "Priest",
+        "Shaman",
+        "Mage",
+        "Warlock",
+        "Druid"
+      ]
+    },
+    "coordPair": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+        { "type": "number", "minimum": 0.0, "maximum": 1.0 }
+      ],
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Normalized [x, y] in Blizzard uiMap space (0.0 to 1.0)."
+    },
+    "waypoint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mapId", "x", "y"],
+      "properties": {
+        "mapId": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Blizzard UiMapID (compatible with C_Map.GetPlayerMapPosition)."
+        },
+        "x": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "y": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "radius": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "default": 15,
+          "description": "Arrival threshold in yards (used by goto tasks and arrival dimming)."
+        },
+        "spots": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/coordPair" },
+          "description": "Optional secondary spawn hotspots on the same mapId; arrow targets the nearest spot."
+        }
+      }
+    },
+    "onlyIf": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Applicability predicate. Step or task is automatically skipped if any specified clause fails.",
+      "properties": {
+        "races": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/race" },
+          "uniqueItems": true
+        },
+        "classes": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/class" },
+          "uniqueItems": true
+        },
+        "questsCompleted": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 1 },
+          "uniqueItems": true,
+          "description": "All listed quest IDs must be flagged completed."
+        },
+        "questsNotCompleted": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 1 },
+          "uniqueItems": true,
+          "description": "None of the listed quest IDs may be flagged completed."
+        },
+        "questsActive": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "minimum": 1 },
+          "uniqueItems": true,
+          "description": "All listed quest IDs must currently be in the player's quest log."
+        },
+        "minLevel": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "maxLevel": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 60
+        },
+        "skills": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name"],
+            "properties": {
+              "id": { "type": "integer", "minimum": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "minRank": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "description": "All listed profession/skill requirements must be met (matching by skillLine ID or skill name, with rank >= minRank)."
+        }
+      }
+    },
+    "step": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "tasks"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Unique step ID within this guide (e.g. s001)."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Short hub or area header displayed on the step card."
+        },
+        "onlyIf": { "$ref": "#/$defs/onlyIf" },
+        "waypoint": {
+          "$ref": "#/$defs/waypoint",
+          "description": "Primary arrow target (for merged steps, precomputed overlap centroid)."
+        },
+        "note": {
+          "type": "string",
+          "description": "Optional short player tip displayed under the tasks."
+        },
+        "sticky": {
+          "type": "boolean",
+          "default": false,
+          "description": "If true, step pins alongside active steps until completed or unstickAt is reached."
+        },
+        "unstickAt": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9_-]+$",
+          "description": "Step ID at which a sticky step automatically unpins if still incomplete."
+        },
+        "tasks": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/task" }
+        }
+      },
+      "dependentRequired": {
+        "unstickAt": ["sticky"]
+      }
+    },
+    "taskBase": {
+      "type": "object",
+      "required": ["type", "label"],
+      "properties": {
+        "type": { "type": "string" },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Concise human-readable instruction shown in the step card."
+        },
+        "arrowLabel": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional effort-phrased action label shown under the directional arrow (e.g. 'Kill Murlocs')."
+        },
+        "optional": {
+          "type": "boolean",
+          "default": false,
+          "description": "Optional tasks do not block step auto-advance."
+        },
+        "onlyIf": { "$ref": "#/$defs/onlyIf" },
+        "waypoint": {
+          "$ref": "#/$defs/waypoint",
+          "description": "Task-specific waypoint; arrow switches here when this is the sole remaining incomplete task."
+        }
+      }
+    },
+    "task": {
+      "allOf": [
+        { "$ref": "#/$defs/taskBase" },
+        {
+          "oneOf": [
+            {
+              "properties": {
+                "type": { "const": "accept" },
+                "questId": { "type": "integer", "minimum": 1 },
+                "npcId": { "type": "integer", "minimum": 1 },
+                "npcName": { "type": "string" },
+                "npcIds": {
+                  "type": "array",
+                  "items": { "type": "integer", "minimum": 1 }
+                },
+                "objectId": { "type": "integer", "minimum": 1 },
+                "itemId": { "type": "integer", "minimum": 1 },
+                "chainXp": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Total undiscounted XP of this quest and its downstream chain (used for drop kill-budget estimation)."
+                },
+                "chainTimeSec": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Estimated seconds to complete and turn in this quest chain."
+                },
+                "questLevel": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Quest/camp level used to estimate mob XP relative to player level."
+                }
+              },
+              "required": ["type", "questId"]
+            },
+            {
+              "properties": {
+                "type": { "const": "complete" },
+                "questId": { "type": "integer", "minimum": 1 },
+                "objIndex": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "1-based index into C_QuestLog.GetQuestObjectives(questId); omit to require whole quest complete."
+                },
+                "objectives": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "description": "Optional fallback list of objective descriptions for multi-objective quests."
+                },
+                "objectiveArrowLabels": {
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 },
+                  "description": "Optional per-objective effort-phrased arrow labels aligned 1-to-1 with C_QuestLog.GetQuestObjectives(questId)."
+                },
+                "objectiveWaypoints": {
+                  "type": "array",
+                  "items": { "$ref": "#/$defs/waypoint" },
+                  "description": "Optional per-objective waypoints aligned 1-to-1 with C_QuestLog.GetQuestObjectives(questId) for multi-objective quests."
+                },
+                "npcIds": {
+                  "type": "array",
+                  "items": { "type": "integer", "minimum": 1 }
+                },
+                "itemId": { "type": "integer", "minimum": 1 }
+              },
+              "required": ["type", "questId"]
+            },
+            {
+              "properties": {
+                "type": { "const": "turnin" },
+                "questId": { "type": "integer", "minimum": 1 },
+                "npcId": { "type": "integer", "minimum": 1 },
+                "npcName": { "type": "string" },
+                "objectId": { "type": "integer", "minimum": 1 }
+              },
+              "required": ["type", "questId"]
+            },
+            {
+              "properties": {
+                "type": { "const": "goto" }
+              },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "xp" },
+                "level": { "type": "integer", "minimum": 1, "maximum": 60 },
+                "xp": { "type": "integer", "minimum": 0, "default": 0 }
+              },
+              "required": ["type", "level"]
+            },
+            {
+              "properties": {
+                "type": { "const": "item" },
+                "itemId": { "type": "integer", "minimum": 1 },
+                "count": { "type": "integer", "minimum": 1, "default": 1 },
+                "vendorNpcId": { "type": "integer", "minimum": 1 },
+                "vendorName": { "type": "string" }
+              },
+              "required": ["type", "itemId", "count"]
+            },
+            {
+              "properties": {
+                "type": { "const": "home" },
+                "subzone": { "type": "string", "minLength": 1 },
+                "npcId": { "type": "integer", "minimum": 1 },
+                "npcName": { "type": "string" }
+              },
+              "required": ["type", "subzone"]
+            },
+            {
+              "properties": {
+                "type": { "const": "hearth" },
+                "destMapId": { "type": "integer", "minimum": 1 },
+                "subzone": { "type": "string" }
+              },
+              "required": ["type", "destMapId"]
+            },
+            {
+              "properties": {
+                "type": { "const": "fp" },
+                "nodeName": { "type": "string", "minLength": 1 },
+                "npcId": { "type": "integer", "minimum": 1 }
+              },
+              "required": ["type", "nodeName"]
+            },
+            {
+              "properties": {
+                "type": { "const": "fly" },
+                "destMapId": { "type": "integer", "minimum": 1 },
+                "destNode": { "type": "string", "minLength": 1 }
+              },
+              "required": ["type", "destMapId", "destNode"]
+            },
+            {
+              "properties": {
+                "type": { "const": "train" },
+                "npcId": { "type": "integer", "minimum": 1 },
+                "npcName": { "type": "string" }
+              },
+              "required": ["type"]
+            },
+            {
+              "properties": {
+                "type": { "const": "note" }
+              },
+              "required": ["type"]
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

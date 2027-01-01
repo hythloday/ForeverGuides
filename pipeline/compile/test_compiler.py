@@ -1,0 +1,1583 @@
+#!/usr/bin/env python3
+"""Unit tests and fixtures for pipeline/compile/compiler.py.
+
+Run:
+    python3 -m unittest -v pipeline/compile/test_compiler.py
+"""
+
+from __future__ import annotations
+
+import sqlite3
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+
+COMPILE_DIR = Path(__file__).resolve().parent
+if str(COMPILE_DIR) not in sys.path:
+    sys.path.insert(0, str(COMPILE_DIR))
+
+import compiler  # noqa: E402
+
+SCHEMA_SQL = """
+CREATE TABLE ingest_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE area_to_uimap (area_id INTEGER PRIMARY KEY, ui_map_id INTEGER NOT NULL);
+CREATE TABLE subzone_to_parent (subzone_id INTEGER PRIMARY KEY, parent_area_id INTEGER NOT NULL);
+CREATE TABLE dungeons (
+    area_id INTEGER PRIMARY KEY,
+    name TEXT NOT NULL,
+    parent_area_id INTEGER,
+    entrance_area_id INTEGER,
+    entrance_ui_map_id INTEGER,
+    entrance_x REAL,
+    entrance_y REAL
+);
+CREATE TABLE dungeon_area_aliases (
+    alias_area_id INTEGER PRIMARY KEY,
+    dungeon_area_id INTEGER NOT NULL
+);
+CREATE TABLE quests (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    required_level INTEGER,
+    quest_level INTEGER,
+    required_races INTEGER,
+    required_classes INTEGER,
+    faction TEXT NOT NULL,
+    zone_or_sort INTEGER,
+    ui_map_id INTEGER,
+    source_item_id INTEGER,
+    next_quest_in_chain INTEGER,
+    quest_flags INTEGER,
+    special_flags INTEGER,
+    parent_quest INTEGER,
+    breadcrumb_for_quest_id INTEGER,
+    required_max_level INTEGER,
+    xp INTEGER,
+    xp_level INTEGER,
+    required_skill_id INTEGER,
+    required_skill_value INTEGER,
+    required_specialization INTEGER,
+    objectives_text_json TEXT,
+    trigger_end_json TEXT
+);
+CREATE TABLE quest_starters (
+    quest_id INTEGER NOT NULL,
+    starter_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    PRIMARY KEY (quest_id, starter_type, entity_id)
+);
+CREATE TABLE quest_finishers (
+    quest_id INTEGER NOT NULL,
+    finisher_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    PRIMARY KEY (quest_id, finisher_type, entity_id)
+);
+CREATE TABLE quest_prereqs (
+    quest_id INTEGER NOT NULL,
+    prereq_type TEXT NOT NULL,
+    target_quest_id INTEGER NOT NULL,
+    PRIMARY KEY (quest_id, prereq_type, target_quest_id)
+);
+CREATE TABLE quest_objectives (
+    quest_id INTEGER NOT NULL,
+    obj_order INTEGER NOT NULL,
+    obj_type TEXT NOT NULL,
+    entity_id INTEGER NOT NULL,
+    text TEXT,
+    extra_json TEXT,
+    PRIMARY KEY (quest_id, obj_order)
+);
+CREATE TABLE npcs (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    sub_name TEXT,
+    min_level INTEGER,
+    max_level INTEGER,
+    rank INTEGER,
+    zone_id INTEGER,
+    ui_map_id INTEGER,
+    faction_id INTEGER,
+    friendly_to_faction TEXT,
+    npc_flags INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE npc_spawns (
+    npc_id INTEGER NOT NULL,
+    area_id INTEGER NOT NULL,
+    ui_map_id INTEGER,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    phase INTEGER
+);
+CREATE TABLE objects (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    zone_id INTEGER,
+    ui_map_id INTEGER,
+    faction_id INTEGER
+);
+CREATE TABLE object_spawns (
+    object_id INTEGER NOT NULL,
+    area_id INTEGER NOT NULL,
+    ui_map_id INTEGER,
+    x REAL NOT NULL,
+    y REAL NOT NULL,
+    phase INTEGER
+);
+CREATE TABLE items (
+    id INTEGER PRIMARY KEY,
+    name TEXT,
+    start_quest INTEGER,
+    flags INTEGER,
+    item_level INTEGER,
+    required_level INTEGER,
+    item_class INTEGER,
+    item_subclass INTEGER
+);
+CREATE TABLE item_drops (
+    item_id INTEGER NOT NULL,
+    source_type TEXT NOT NULL,
+    source_id INTEGER NOT NULL,
+    drop_rate REAL,
+    PRIMARY KEY (item_id, source_type, source_id)
+);
+CREATE TABLE item_vendors (
+    item_id INTEGER NOT NULL,
+    npc_id INTEGER NOT NULL,
+    PRIMARY KEY (item_id, npc_id)
+);
+CREATE TABLE item_related_quests (
+    item_id INTEGER NOT NULL,
+    quest_id INTEGER NOT NULL,
+    PRIMARY KEY (item_id, quest_id)
+);
+"""
+
+ELWYNN_MAP_ID = 1429
+WESTFALL_MAP_ID = 1436
+DEADMINES_AREA_ID = 1581
+
+
+class FixtureDB:
+    """Minimal SQLite fixture matching build/forever.sqlite schema."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.conn = sqlite3.connect(str(path))
+        self.conn.executescript(SCHEMA_SQL)
+        self.conn.execute("INSERT INTO ingest_meta (key, value) VALUES ('questiedb_commit', 'test-fixture')")
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.commit()
+        self.conn.close()
+
+    def add_npc(
+        self,
+        npc_id: int,
+        name: str,
+        spawns: list[tuple[int, float, float]],
+        friendly: str = "A",
+        area_id: int = 40,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO npcs (id, name, friendly_to_faction, npc_flags) VALUES (?, ?, ?, 0)",
+            (npc_id, name, friendly),
+        )
+        for map_id, x, y in spawns:
+            self.conn.execute(
+                "INSERT INTO npc_spawns (npc_id, area_id, ui_map_id, x, y) VALUES (?, ?, ?, ?, ?)",
+                (npc_id, area_id, map_id, x, y),
+            )
+
+    def add_quest(
+        self,
+        quest_id: int,
+        name: str,
+        *,
+        ui_map_id: int | None,
+        zone_or_sort: int,
+        required_level: int,
+        quest_level: int,
+        xp: int,
+        starters: list[tuple[str, int]],
+        finishers: list[tuple[str, int]],
+        faction: str = "Alliance",
+        breadcrumb_for: int | None = None,
+        prereq_single: list[int] | None = None,
+        objectives: list[tuple[str, int, str | None]] | None = None,
+        required_classes: int = 0,
+        required_skill_id: int | None = None,
+        required_skill_value: int | None = None,
+    ) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO quests (
+                id, name, required_level, quest_level, required_races, required_classes,
+                faction, zone_or_sort, ui_map_id, special_flags, breadcrumb_for_quest_id, xp,
+                required_skill_id, required_skill_value
+            ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+            """,
+            (
+                quest_id, name, required_level, quest_level, required_classes, faction, zone_or_sort,
+                ui_map_id, breadcrumb_for, xp, required_skill_id, required_skill_value,
+            ),
+        )
+        for stype, eid in starters:
+            self.conn.execute(
+                "INSERT INTO quest_starters (quest_id, starter_type, entity_id) VALUES (?, ?, ?)",
+                (quest_id, stype, eid),
+            )
+        for ftype, eid in finishers:
+            self.conn.execute(
+                "INSERT INTO quest_finishers (quest_id, finisher_type, entity_id) VALUES (?, ?, ?)",
+                (quest_id, ftype, eid),
+            )
+        for pid in prereq_single or []:
+            self.conn.execute(
+                "INSERT INTO quest_prereqs (quest_id, prereq_type, target_quest_id) VALUES (?, 'single', ?)",
+                (quest_id, pid),
+            )
+        for idx, (otype, eid, text) in enumerate(objectives or [], start=1):
+            self.conn.execute(
+                "INSERT INTO quest_objectives (quest_id, obj_order, obj_type, entity_id, text) VALUES (?, ?, ?, ?, ?)",
+                (quest_id, idx, otype, eid, text),
+            )
+
+    def add_dungeon(self, area_id: int, name: str) -> None:
+        self.conn.execute("INSERT INTO dungeons (area_id, name) VALUES (?, ?)", (area_id, name))
+        self.conn.execute(
+            "INSERT INTO dungeon_area_aliases (alias_area_id, dungeon_area_id) VALUES (?, ?)",
+            (area_id, area_id),
+        )
+
+
+def build_westfall_saldean_gryan_fixture(db_path: Path) -> None:
+    """Build a focused Westfall fixture centered on Farmer Saldean -> Gryan Stoutmantle + Westfall Stew."""
+    db = FixtureDB(db_path)
+
+    # NPCs with real Westfall / Elwynn coordinates
+    db.add_npc(238, "Verna Furlbrow", [(WESTFALL_MAP_ID, 0.5992, 0.1942)])
+    db.add_npc(233, "Farmer Saldean", [(WESTFALL_MAP_ID, 0.5604, 0.3123)])
+    db.add_npc(235, "Salma Saldean", [(WESTFALL_MAP_ID, 0.5642, 0.3052)])
+    db.add_npc(234, "Gryan Stoutmantle", [(WESTFALL_MAP_ID, 0.5633, 0.4752)])
+    db.add_npc(821, "Captain Danuvin", [(WESTFALL_MAP_ID, 0.5642, 0.4762)])
+    db.add_npc(240, "Marshal Dughan", [(ELWYNN_MAP_ID, 0.4211, 0.6593)], area_id=12)
+
+    # Objective mobs
+    db.add_npc(95, "Defias Trapper", [(WESTFALL_MAP_ID, 0.4609, 0.2246)], friendly="")
+    db.add_npc(454, "Young Goretusk", [(WESTFALL_MAP_ID, 0.5523, 0.4294)], friendly="")
+    db.add_npc(117, "Riverpaw Gnoll", [(WESTFALL_MAP_ID, 0.6106, 0.7360)], friendly="")
+
+    # Cross-map delivery quest: tagged Elwynn (1429), started at Farmer Saldean (or Marshal Dughan),
+    # finished at Gryan Stoutmantle on Westfall (1436).
+    db.add_quest(
+        109,
+        "Report to Gryan Stoutmantle",
+        ui_map_id=ELWYNN_MAP_ID,
+        zone_or_sort=12,
+        required_level=9,
+        quest_level=10,
+        xp=630,
+        starters=[("npc", 233), ("npc", 240)],
+        finishers=[("npc", 234)],
+    )
+
+    # Westfall Stew chain (Furlbrow -> Salma Saldean -> Young Goretusk)
+    db.add_quest(
+        36,
+        "Westfall Stew",
+        ui_map_id=WESTFALL_MAP_ID,
+        zone_or_sort=40,
+        required_level=9,
+        quest_level=10,
+        xp=420,
+        starters=[("npc", 238)],
+        finishers=[("npc", 235)],
+    )
+    db.add_quest(
+        38,
+        "Westfall Stew",
+        ui_map_id=WESTFALL_MAP_ID,
+        zone_or_sort=40,
+        required_level=9,
+        quest_level=13,
+        xp=910,
+        starters=[("npc", 235)],
+        finishers=[("npc", 235)],
+        prereq_single=[36],
+        objectives=[("creature", 454, "Kill Young Goretusk")],
+    )
+
+    # Sentinel Hill quests
+    db.add_quest(
+        12,
+        "The People's Militia",
+        ui_map_id=WESTFALL_MAP_ID,
+        zone_or_sort=40,
+        required_level=9,
+        quest_level=12,
+        xp=910,
+        starters=[("npc", 234)],
+        finishers=[("npc", 234)],
+        objectives=[("creature", 95, "Kill Defias Trapper")],
+    )
+    db.add_quest(
+        102,
+        "Patrolling Westfall",
+        ui_map_id=WESTFALL_MAP_ID,
+        zone_or_sort=40,
+        required_level=8,
+        quest_level=14,
+        xp=980,
+        starters=[("npc", 821)],
+        finishers=[("npc", 821)],
+        objectives=[("creature", 117, "Kill Riverpaw Gnoll")],
+    )
+
+    db.close()
+
+
+def task_positions(guide: dict[str, Any]) -> dict[tuple[str, int], tuple[int, dict[str, Any]]]:
+    """Return {(task_type, quest_id): (step_index, task)} for every quest task in guide."""
+    out: dict[tuple[str, int], tuple[int, dict[str, Any]]] = {}
+    for idx, step in enumerate(guide["steps"]):
+        for task in step["tasks"]:
+            qid = task.get("questId")
+            if qid is not None:
+                out[(task["type"], qid)] = (idx, task)
+    return out
+
+
+class TestSaldeanToGryanFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self._tmp.name) / "westfall_fixture.sqlite"
+        build_westfall_saldean_gryan_fixture(self.db_path)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def test_cross_map_report_to_gryan_recovered_in_westfall(self) -> None:
+        conn = sqlite3.connect(str(self.db_path))
+        wf_quests = compiler.load_zone_quests(conn, WESTFALL_MAP_ID, "Alliance", None, 10, 20)
+        elwynn_quests = compiler.load_zone_quests(conn, ELWYNN_MAP_ID, "Alliance", None, 1, 12)
+        conn.close()
+
+        self.assertIn(109, wf_quests)
+        q109 = wf_quests[109]
+        self.assertEqual(q109.starter_id, 233)
+        self.assertEqual(q109.starter_name, "Farmer Saldean")
+        self.assertEqual(q109.finisher_id, 234)
+        self.assertEqual(q109.finisher_name, "Gryan Stoutmantle")
+        self.assertTrue(q109.is_auto_complete)
+
+        # Not loaded in Elwynn since Gryan Stoutmantle isn't on Elwynn
+        self.assertNotIn(109, elwynn_quests)
+
+        guide = compiler.compile_zone_guide(
+            db_path=self.db_path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="test_westfall",
+            title="Westfall Fixture",
+            accumulate_dungeons=False,
+        )
+        pos = task_positions(guide)
+        self.assertIn(("accept", 109), pos)
+        self.assertIn(("turnin", 109), pos)
+        accept_idx, accept_task = pos[("accept", 109)]
+        turnin_idx, turnin_task = pos[("turnin", 109)]
+        self.assertEqual(accept_task["npcName"], "Farmer Saldean")
+        self.assertEqual(turnin_task["npcName"], "Gryan Stoutmantle")
+        self.assertLess(accept_idx, turnin_idx)
+
+    def test_cross_map_excludes_dungeons_unresolvable_objectives_and_own_map_duplicates(self) -> None:
+        db = FixtureDB(Path(self._tmp.name) / "edge_cases.sqlite")
+        db.add_npc(233, "Farmer Saldean", [(WESTFALL_MAP_ID, 0.5604, 0.3123)])
+        db.add_npc(234, "Gryan Stoutmantle", [(WESTFALL_MAP_ID, 0.5633, 0.4752)])
+        db.add_npc(240, "Marshal Dughan", [(ELWYNN_MAP_ID, 0.4211, 0.6593)], area_id=12)
+        db.add_npc(999, "Elwynn Wolf", [(ELWYNN_MAP_ID, 0.50, 0.50)], friendly="", area_id=12)
+        db.add_npc(998, "Dual-Zone Herald", [(ELWYNN_MAP_ID, 0.40, 0.60), (WESTFALL_MAP_ID, 0.55, 0.35)])
+
+        # 1. Dungeon quest with starter & finisher on Westfall -> must stay excluded
+        db.add_dungeon(DEADMINES_AREA_ID, "The Deadmines")
+        db.add_quest(
+            166,
+            "The Defias Brotherhood",
+            ui_map_id=291,
+            zone_or_sort=DEADMINES_AREA_ID,
+            required_level=14,
+            quest_level=20,
+            xp=2600,
+            starters=[("npc", 234)],
+            finishers=[("npc", 234)],
+        )
+
+        # 2. Cross-map quest whose objective mob only spawns in Elwynn -> must stay excluded
+        db.add_quest(
+            9001,
+            "Hunt in Elwynn",
+            ui_map_id=ELWYNN_MAP_ID,
+            zone_or_sort=12,
+            required_level=10,
+            quest_level=12,
+            xp=700,
+            starters=[("npc", 233)],
+            finishers=[("npc", 234)],
+            objectives=[("creature", 999, "Kill Elwynn Wolf")],
+        )
+
+        # 3. Cross-map quest already completable on its own ui_map_id (Elwynn) -> must not duplicate into Westfall
+        db.add_quest(
+            9002,
+            "Already Completable in Elwynn",
+            ui_map_id=ELWYNN_MAP_ID,
+            zone_or_sort=12,
+            required_level=10,
+            quest_level=12,
+            xp=500,
+            starters=[("npc", 998)],
+            finishers=[("npc", 998)],
+        )
+        db.close()
+
+        conn = sqlite3.connect(str(db.path))
+        wf_quests = compiler.load_zone_quests(conn, WESTFALL_MAP_ID, "Alliance", None, 10, 20)
+        elwynn_quests = compiler.load_zone_quests(conn, ELWYNN_MAP_ID, "Alliance", None, 10, 20)
+        conn.close()
+
+        self.assertNotIn(166, wf_quests)
+        self.assertNotIn(9001, wf_quests)
+        self.assertNotIn(9002, wf_quests)
+        self.assertIn(9002, elwynn_quests)
+
+    def test_saldean_and_westfall_stew_picked_up_before_sentinel_hill(self) -> None:
+        """Target sorting behavior: Furlbrow (Westfall Stew) & Saldean (Report to Gryan) before Sentinel Hill."""
+        guide = compiler.compile_zone_guide(
+            db_path=self.db_path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="test_westfall_order",
+            title="Westfall Ordering Fixture",
+            accumulate_dungeons=False,
+        )
+        pos = task_positions(guide)
+        stew_accept_idx, _ = pos[("accept", 36)]
+        report_accept_idx, _ = pos[("accept", 109)]
+        militia_accept_idx, _ = pos[("accept", 12)]
+        patrol_accept_idx, _ = pos[("accept", 102)]
+
+        self.assertLess(stew_accept_idx, militia_accept_idx)
+        self.assertLess(report_accept_idx, militia_accept_idx)
+        self.assertLess(stew_accept_idx, patrol_accept_idx)
+
+    def test_sop_solver_saldean_and_westfall_stew_before_sentinel_hill(self) -> None:
+        """SOP solver should naturally sweep Furlbrow -> Saldean -> Sentinel Hill with less backtracking."""
+        guide_sop = compiler.compile_zone_guide(
+            db_path=self.db_path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="test_westfall_sop",
+            title="Westfall SOP Fixture",
+            accumulate_dungeons=False,
+            solver="sop",
+        )
+        pos = task_positions(guide_sop)
+        stew_accept_idx, _ = pos[("accept", 36)]
+        report_accept_idx, _ = pos[("accept", 109)]
+        militia_accept_idx, _ = pos[("accept", 12)]
+        patrol_accept_idx, _ = pos[("accept", 102)]
+
+        # Precedence invariants hold for all 5 quests
+        for qid in (109, 36, 38, 12, 102):
+            self.assertIn(("accept", qid), pos)
+            self.assertIn(("turnin", qid), pos)
+            self.assertLessEqual(pos[("accept", qid)][0], pos[("turnin", qid)][0])
+        self.assertLessEqual(pos[("turnin", 36)][0], pos[("accept", 38)][0])
+
+        # Target ordering: Furlbrow & Saldean before Sentinel Hill
+        self.assertLess(stew_accept_idx, militia_accept_idx)
+        self.assertLess(report_accept_idx, militia_accept_idx)
+        self.assertLess(stew_accept_idx, patrol_accept_idx)
+
+    def test_sop_solver_is_deterministic(self) -> None:
+        g1 = compiler.compile_zone_guide(
+            db_path=self.db_path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="test_det_1",
+            title="Det Test",
+            accumulate_dungeons=False,
+            solver="sop",
+        )
+        g2 = compiler.compile_zone_guide(
+            db_path=self.db_path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="test_det_1",
+            title="Det Test",
+            accumulate_dungeons=False,
+            solver="sop",
+        )
+        self.assertEqual(g1["steps"], g2["steps"])
+
+    def test_sop_death_skip_level_10_vs_11_before_and_after_combat(self) -> None:
+        """Death-skip > level 10 is forbidden before combat, but allowed when no combat follows."""
+        db = FixtureDB(Path(self._tmp.name) / "deathskip_fixture.sqlite")
+        # Hub & Spirit Healer on the west side of Elwynn
+        db.add_npc(240, "Marshal Dughan", [(ELWYNN_MAP_ID, 0.40, 0.60)])
+        db.add_npc(6491, "Spirit Healer", [(ELWYNN_MAP_ID, 0.395, 0.605)], friendly="AH")
+        # Two chained far-east quests: Q7001 -> Q7002 (so combat follows Q7001's turn-in,
+        # while NO combat follows Q7002's camp!)
+        db.add_npc(500, "Far East Wolf", [(ELWYNN_MAP_ID, 0.85, 0.60)], friendly="")
+        db.add_npc(501, "Far North-East Bear", [(ELWYNN_MAP_ID, 0.85, 0.20)], friendly="")
+        db.add_quest(
+            7001,
+            "Far East Hunt I",
+            ui_map_id=ELWYNN_MAP_ID,
+            zone_or_sort=12,
+            required_level=1,
+            quest_level=11,
+            xp=500,
+            starters=[("npc", 240)],
+            finishers=[("npc", 240)],
+            objectives=[("creature", 500, "Kill Far East Wolf")],
+        )
+        db.add_quest(
+            7002,
+            "Far East Hunt II",
+            ui_map_id=ELWYNN_MAP_ID,
+            zone_or_sort=12,
+            required_level=1,
+            quest_level=12,
+            xp=500,
+            starters=[("npc", 240)],
+            finishers=[("npc", 240)],
+            prereq_single=[7001],
+            objectives=[("creature", 501, "Kill Far North-East Bear")],
+        )
+        db.close()
+
+        # At level 10 (<= 10): both camps can death-skip back to Marshal Dughan
+        # (first has maxLevel=10 because Q7002 combat follows; second has no combat after so no maxLevel needed)
+        g_low = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=ELWYNN_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=15,
+            guide_id="test_ds_low",
+            title="DS Low",
+            accumulate_dungeons=False,
+            solver="sop",
+            allow_death_skips=True,
+        )
+        ds_steps_low = [s for s in g_low["steps"] if s["title"] == "Death-Skip to Graveyard"]
+        self.assertEqual(len(ds_steps_low), 2)
+        self.assertEqual(ds_steps_low[0].get("onlyIf"), {"maxLevel": 10})
+        self.assertIsNone(ds_steps_low[1].get("onlyIf"))
+
+        # At level 11 (> 10): first camp CANNOT death-skip (Q7002 combat follows),
+        # but the final camp CAN death-skip (no combat follows)!
+        g_high = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=ELWYNN_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=11,
+            max_level=15,
+            guide_id="test_ds_high",
+            title="DS High",
+            accumulate_dungeons=False,
+            solver="sop",
+            allow_death_skips=True,
+        )
+        ds_steps_high = [s for s in g_high["steps"] if s["title"] == "Death-Skip to Graveyard"]
+        self.assertEqual(len(ds_steps_high), 1)
+        self.assertIsNone(ds_steps_high[0].get("onlyIf"))
+        # Verify the death-skip happens after the last camp (no complete task after it)
+        ds_idx = g_high["steps"].index(ds_steps_high[0])
+        for later_step in g_high["steps"][ds_idx + 1 :]:
+            for t in later_step["tasks"]:
+                self.assertNotEqual(t["type"], "complete")
+
+    def test_split_widely_separated_objectives_into_separate_graph_vertices(self) -> None:
+        """Widely separated objectives become separate camp vertices with objIndex; co-located objectives stay merged."""
+        db = FixtureDB(self.db_path.parent / "split_obj.sqlite")
+        db.add_npc(253092, "Alba Fairmoon", [(WESTFALL_MAP_ID, 0.525, 0.530)], friendly="A", area_id=40)
+
+        # Two distant wells (distance ~0.22 > CAMP_MERGE_DIST=0.055)
+        db.add_npc(601, "North Well Mob", [(WESTFALL_MAP_ID, 0.566, 0.187)], friendly="", area_id=40)
+        db.add_npc(602, "Central Well Mob", [(WESTFALL_MAP_ID, 0.461, 0.381)], friendly="", area_id=40)
+
+        # Two co-located mobs (distance ~0.01 <= CAMP_MERGE_DIST)
+        db.add_npc(603, "Co-located Mob A", [(WESTFALL_MAP_ID, 0.436, 0.689)], friendly="", area_id=40)
+        db.add_npc(604, "Co-located Mob B", [(WESTFALL_MAP_ID, 0.440, 0.692)], friendly="", area_id=40)
+
+        db.add_quest(
+            8001,
+            "Two Distant Wells",
+            zone_or_sort=40,
+            ui_map_id=WESTFALL_MAP_ID,
+            required_level=10,
+            quest_level=12,
+            xp=450,
+            starters=[("npc", 253092)],
+            finishers=[("npc", 253092)],
+            objectives=[("creature", 601, "Sample North Well"), ("creature", 602, "Sample Central Well")],
+        )
+        db.add_quest(
+            8002,
+            "Co-located Pair",
+            zone_or_sort=40,
+            ui_map_id=WESTFALL_MAP_ID,
+            required_level=10,
+            quest_level=12,
+            xp=450,
+            starters=[("npc", 253092)],
+            finishers=[("npc", 253092)],
+            objectives=[("creature", 603, "Kill Mob A"), ("creature", 604, "Kill Mob B")],
+        )
+        db.close()
+
+        for solver_name in ("sop", "greedy"):
+            guide = compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"test_split_{solver_name}",
+                title=f"Split Test ({solver_name})",
+                accumulate_dungeons=False,
+                solver=solver_name,
+            )
+            q8001_completes = [
+                t for s in guide["steps"] for t in s["tasks"]
+                if t["type"] == "complete" and t["questId"] == 8001
+            ]
+            self.assertEqual(len(q8001_completes), 2, f"{solver_name}: expected 2 split complete tasks for Q8001")
+            self.assertEqual(sorted(t.get("objIndex") for t in q8001_completes), [1, 2])
+
+            q8002_completes = [
+                t for s in guide["steps"] for t in s["tasks"]
+                if t["type"] == "complete" and t["questId"] == 8002
+            ]
+            self.assertEqual(len(q8002_completes), 1, f"{solver_name}: expected 1 unsplit complete task for Q8002")
+            self.assertIsNone(q8002_completes[0].get("objIndex"))
+            self.assertEqual(len(q8002_completes[0].get("objectiveWaypoints") or []), 2)
+
+    def test_profession_quests_excluded_from_routing_and_tagged_post_solve(self) -> None:
+        """Profession-gated quests must not alter the main route and must be attached with onlyIf.skills."""
+        db_base = FixtureDB(self.db_path.parent / "prof_base.sqlite")
+        db_prof = FixtureDB(self.db_path.parent / "prof_with.sqlite")
+        for db in (db_base, db_prof):
+            db.add_npc(253395, "Ozwin Ironsprocket", [(WESTFALL_MAP_ID, 0.5153, 0.3231)])
+            db.add_npc(36, "Harvest Golem", [(WESTFALL_MAP_ID, 0.5284, 0.3100)])
+            db.add_quest(
+                92909,
+                "Harvesting the Harvesters",
+                zone_or_sort=40,
+                ui_map_id=WESTFALL_MAP_ID,
+                required_level=8,
+                quest_level=15,
+                xp=1050,
+                starters=[("npc", 253395)],
+                finishers=[("npc", 253395)],
+                objectives=[("creature", 36, "Kill Harvest Golem")],
+            )
+
+        # Add an Engineering-only item-drop quest + follow-up to db_prof only
+        db_prof.conn.execute(
+            "INSERT INTO items (id, name, start_quest) VALUES (255155, 'Precessive Autocognition Assembly', 92910)"
+        )
+        db_prof.conn.execute(
+            "INSERT INTO item_drops (item_id, source_type, source_id, drop_rate) VALUES (255155, 'npc', 36, NULL)"
+        )
+        db_prof.add_quest(
+            92910,
+            "Harvesting the Harvesters",
+            zone_or_sort=40,
+            ui_map_id=WESTFALL_MAP_ID,
+            required_level=8,
+            quest_level=15,
+            xp=525,
+            starters=[("item", 255155)],
+            finishers=[("npc", 253395)],
+            required_skill_id=202,
+            required_skill_value=1,
+        )
+        db_base.close()
+        db_prof.close()
+
+        for solver_name in ("sop", "greedy"):
+            g_base = compiler.compile_zone_guide(
+                db_path=db_base.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"prof_base_{solver_name}",
+                title=f"Prof Base ({solver_name})",
+                accumulate_dungeons=False,
+                solver=solver_name,
+            )
+            g_prof = compiler.compile_zone_guide(
+                db_path=db_prof.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"prof_with_{solver_name}",
+                title=f"Prof With ({solver_name})",
+                accumulate_dungeons=False,
+                solver=solver_name,
+            )
+            # Main route step count and step waypoints must be identical
+            self.assertEqual(len(g_prof["steps"]), len(g_base["steps"]))
+            self.assertEqual(
+                [s.get("waypoint") for s in g_prof["steps"]],
+                [s.get("waypoint") for s in g_base["steps"]],
+            )
+            # Engineering quest tasks must be present and gated by onlyIf.skills
+            q92910_tasks = [
+                t for s in g_prof["steps"] for t in s["tasks"]
+                if t.get("questId") == 92910
+            ]
+            self.assertEqual([t["type"] for t in q92910_tasks], ["accept", "turnin"])
+            for t in q92910_tasks:
+                self.assertEqual(
+                    (t.get("onlyIf") or {}).get("skills"),
+                    [{"id": 202, "name": "Engineering", "minRank": 1}],
+                )
+
+
+    def test_effort_arrow_label_synthesis(self) -> None:
+        import effort
+
+        self.assertEqual(
+            effort.summarize_npcs(["Murloc Coastrunner", "Murloc Tidehunter", "Murloc Warrior"]),
+            "Kill Murlocs",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Timber Wolf", "Young Wolf"]),
+            "Kill Wolves",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Vile Fin Murloc", "Vile Fin Tidehunter"]),
+            "Kill Vile Fin Murlocs",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Flesh Eater", "Bone Chewer", "Brain Eater"], hint="Ghoul Fang"),
+            "Kill Ghouls",
+        )
+        self.assertEqual(
+            effort.make_objective_effort_label(
+                "item", "Collect Molsen Farm Water Sample", (), ["Molsen Farm Water Well"], item_name="Molsen Farm Water Sample"
+            ),
+            "Use Molsen Farm Water Well",
+        )
+        self.assertEqual(
+            effort.make_objective_effort_label(
+                "item", "Collect Milly's Harvest", (), ["Milly's Harvest"], item_name="Milly's Harvest"
+            ),
+            "Loot Milly's Harvest",
+        )
+        self.assertEqual(
+            effort.combine_effort_labels(["Kill Murloc", "Kill Murloc Streamrunner"]),
+            "Kill Murlocs",
+        )
+
+    def test_optional_item_chain_guards_followup_tasks(self) -> None:
+        """Follow-up quests chained off an optional item-drop quest must gate turnin/complete on questsActive."""
+        db = FixtureDB(self.db_path.parent / "opt_chain.sqlite")
+        db.add_npc(234, "Marshal McBride", [(WESTFALL_MAP_ID, 0.56, 0.47)], friendly="A")
+        db.add_npc(126, "Murloc Coastrunner", [(WESTFALL_MAP_ID, 0.35, 0.17)], friendly=None)
+        db.add_npc(127, "Murloc Tidehunter", [(WESTFALL_MAP_ID, 0.36, 0.18)], friendly=None)
+        db.conn.execute("INSERT INTO objects (id, name, zone_id, ui_map_id) VALUES (35, 'Footlocker', 40, ?)", (WESTFALL_MAP_ID,))
+        db.conn.execute("INSERT INTO object_spawns (object_id, area_id, ui_map_id, x, y) VALUES (35, 40, ?, 0.26, 0.48)", (WESTFALL_MAP_ID,))
+        db.conn.execute("INSERT INTO objects (id, name, zone_id, ui_map_id) VALUES (36, 'Broken Barrel', 40, ?)", (WESTFALL_MAP_ID,))
+        db.conn.execute("INSERT INTO object_spawns (object_id, area_id, ui_map_id, x, y) VALUES (36, 40, ?, 0.41, 0.48)", (WESTFALL_MAP_ID,))
+        db.conn.execute("INSERT INTO items (id, name, start_quest) VALUES (1357, 'Treasure Map', 136)")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id, drop_rate) VALUES (1357, 'npc', 126, 2.0)")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id, drop_rate) VALUES (1357, 'npc', 127, 2.0)")
+
+        # Anchor quest so the zone has a standard starting hub
+        db.add_quest(
+            100, "Anchor Quest", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=12, xp=500,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            objectives=[("creature", 126, "Kill Murloc Coastrunner")],
+        )
+        # Optional RNG item-drop root quest (136) -> object follow-up (138)
+        db.add_quest(
+            136, "Hidden Treasure 1", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=16, xp=600,
+            starters=[("item", 1357)], finishers=[("object", 35)],
+        )
+        db.add_quest(
+            138, "Hidden Treasure 2", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=16, xp=700,
+            starters=[("object", 35)], finishers=[("object", 36)],
+            prereq_single=[136],
+        )
+        db.close()
+
+        for solver_name in ("sop", "greedy"):
+            guide = compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"opt_chain_{solver_name}",
+                title=f"Opt Chain ({solver_name})",
+                accumulate_dungeons=False,
+                solver=solver_name,
+            )
+            tasks = [t for s in guide["steps"] for t in s["tasks"]]
+            t136_acc = [t for t in tasks if t.get("questId") == 136 and t["type"] == "accept"]
+            t136_turn = [t for t in tasks if t.get("questId") == 136 and t["type"] == "turnin"]
+            t138_acc = [t for t in tasks if t.get("questId") == 138 and t["type"] == "accept"]
+            t138_turn = [t for t in tasks if t.get("questId") == 138 and t["type"] == "turnin"]
+            self.assertEqual(len(t136_acc), 1)
+            self.assertTrue(t136_acc[0].get("optional"))
+            self.assertEqual((t136_turn[0].get("onlyIf") or {}).get("questsActive"), [136])
+            self.assertEqual((t138_acc[0].get("onlyIf") or {}).get("questsCompleted"), [136])
+            self.assertEqual((t138_turn[0].get("onlyIf") or {}).get("questsActive"), [138])
+
+    def test_cross_zone_pickups_hub_and_standalone_object(self) -> None:
+        """Cross-zone pickups attach to matching hubs or insert minimal-detour standalone steps."""
+        db = FixtureDB(self.db_path.parent / "cross_zone.sqlite")
+        # Hub at Sentinel Hill (0.53, 0.53), mob camp at Jangolode Mine (0.30, 0.52)
+        db.add_npc(234, "Gryan Stoutmantle", [(WESTFALL_MAP_ID, 0.53, 0.53)], friendly="A")
+        db.add_npc(1426, "Riverpaw Miner", [(WESTFALL_MAP_ID, 0.30, 0.52)], friendly=None)
+        # Off-map finishers (Redridge 1433, The Barrens 1413)
+        db.add_npc(266, "Wiley the Black", [(1433, 0.27, 0.45)], friendly="A")
+        db.conn.execute("INSERT INTO objects (id, name, zone_id, ui_map_id) VALUES (415107, 'Burned-Out Remains', 40, ?)", (WESTFALL_MAP_ID,))
+        db.conn.execute("INSERT INTO object_spawns (object_id, area_id, ui_map_id, x, y) VALUES (415107, 40, ?, 0.3741, 0.507)", (WESTFALL_MAP_ID,))
+        db.conn.execute("INSERT INTO objects (id, name, zone_id, ui_map_id) VALUES (415106, 'Burned-Out Remains', 17, 1413)")
+        db.conn.execute("INSERT INTO object_spawns (object_id, area_id, ui_map_id, x, y) VALUES (415106, 17, 1413, 0.4636, 0.739)")
+
+        # Main in-zone quest
+        db.add_quest(
+            100, "Clear the Mine", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=14, xp=800,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            objectives=[("creature", 1426, "Kill Riverpaw Miner")],
+        )
+        # Cross-zone hub follow-up (requires q=100, turns in at Redridge)
+        db.add_quest(
+            65, "The Defias Brotherhood", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=14, quest_level=18, xp=1350,
+            starters=[("npc", 234)], finishers=[("npc", 266)],
+            prereq_single=[100],
+        )
+        # Cross-zone standalone object pickup (Cozy Sleeping Bag start -> The Barrens)
+        db.add_quest(
+            79008, "... and that note you found", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=14, quest_level=22, xp=1750,
+            starters=[("object", 415107)], finishers=[("object", 415106)],
+        )
+        # Cross-zone quest with unmet out-of-zone prereq -> must NOT be included
+        db.add_quest(
+            135, "Unmet Prereq Chain", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=14, quest_level=18, xp=680,
+            starters=[("npc", 234)], finishers=[("npc", 266)],
+            prereq_single=[9999],
+        )
+        db.close()
+
+        for solver_name in ("sop", "greedy"):
+            guide = compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"cz_{solver_name}",
+                title=f"Cross-Zone ({solver_name})",
+                accumulate_dungeons=False,
+                solver=solver_name,
+            )
+            steps = guide["steps"]
+            # Step IDs must remain contiguous s001..sNNN after standalone insertion
+            self.assertEqual([s["id"] for s in steps], [f"s{i:03d}" for i in range(1, len(steps) + 1)])
+
+            # q=65 must be attached to the hub turnin step of q=100 (after q=100 turnin)
+            q100_turn_idx = next(
+                i for i, s in enumerate(steps)
+                if any(t.get("questId") == 100 and t["type"] == "turnin" for t in s["tasks"])
+            )
+            q65_idx = next(
+                i for i, s in enumerate(steps)
+                if any(t.get("questId") == 65 and t["type"] == "accept" for t in s["tasks"])
+            )
+            self.assertEqual(q65_idx, q100_turn_idx)
+            t65 = next(t for t in steps[q65_idx]["tasks"] if t.get("questId") == 65)
+            self.assertTrue(t65.get("optional"))
+            self.assertEqual(t65["label"], "Accept [The Defias Brotherhood] (Redridge Mountains)")
+            self.assertEqual((t65.get("onlyIf") or {}).get("questsCompleted"), [100])
+
+            # q=79008 must be a standalone pickup step with objectId=415107 and optional=True
+            q79008_steps = [
+                (i, s) for i, s in enumerate(steps)
+                if any(t.get("questId") == 79008 and t["type"] == "accept" for t in s["tasks"])
+            ]
+            self.assertEqual(len(q79008_steps), 1)
+            _, st_sb = q79008_steps[0]
+            self.assertEqual(len(st_sb["tasks"]), 1)
+            t_sb = st_sb["tasks"][0]
+            self.assertTrue(t_sb.get("optional"))
+            self.assertEqual(t_sb["objectId"], 415107)
+            self.assertEqual(t_sb["arrowLabel"], "Interact with Burned-Out Remains")
+            self.assertEqual(t_sb["label"], "Accept [... and that note you found] (The Barrens)")
+
+            # q=135 (unmet prereq) must be excluded
+            all_qids = {t.get("questId") for s in steps for t in s["tasks"]}
+            self.assertNotIn(135, all_qids)
+
+        # Opt-out flag disables cross-zone pickups cleanly
+        guide_no_cz = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="cz_off",
+            title="Cross-Zone Off",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            solver="sop",
+        )
+        all_qids_off = {t.get("questId") for s in guide_no_cz["steps"] for t in s["tasks"]}
+        self.assertNotIn(65, all_qids_off)
+        self.assertNotIn(79008, all_qids_off)
+
+    def test_foreign_zone_objectives_standalone_merged_and_filtered(self) -> None:
+        """Foreign-zone quests with in-zone objectives emit questsActive-gated complete tasks."""
+        db = FixtureDB(self.db_path.parent / "foreign_objs.sqlite")
+        # Hub at Sentinel Hill (0.53, 0.53), mob camp at Jangolode Mine (0.30, 0.52)
+        db.add_npc(234, "Gryan Stoutmantle", [(WESTFALL_MAP_ID, 0.53, 0.53)], friendly="A")
+        db.add_npc(1426, "Riverpaw Miner", [(WESTFALL_MAP_ID, 0.30, 0.52)], friendly=None)
+        # Stormwind NPC (Baros Alexston) on map 1453
+        db.add_npc(1646, "Baros Alexston", [(1453, 0.5774, 0.4786)], friendly="A")
+        # Redridge NPC + Redridge Goretusk (spawns in both Redridge 1433 and Westfall 1436)
+        db.add_npc(344, "Chef Breanna", [(1433, 0.22, 0.43)], friendly="A")
+        db.add_npc(547, "Great Goretusk", [(1433, 0.30, 0.50), (WESTFALL_MAP_ID, 0.50, 0.40)], friendly=None)
+        # Simple Compass object in Westfall (away from camp > CAMP_MERGE_DIST)
+        db.conn.execute(
+            "INSERT INTO objects (id, name, zone_id, ui_map_id) VALUES (1166, 'Simple Compass', 40, ?)",
+            (WESTFALL_MAP_ID,),
+        )
+        db.conn.execute(
+            "INSERT INTO object_spawns (object_id, area_id, ui_map_id, x, y) VALUES (1166, 40, ?, 0.3624, 0.5452)",
+            (WESTFALL_MAP_ID,),
+        )
+        db.conn.execute("INSERT INTO items (id, name) VALUES (2998, 'Simple Compass')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (2998, 'object', 1166)")
+        # Multi-objective foreign quest item: obj 1 drops from Riverpaw Miner (Westfall), obj 2 in Redridge
+        db.conn.execute("INSERT INTO items (id, name) VALUES (5555, 'Miner Relic')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (5555, 'npc', 1426)")
+        db.conn.execute("INSERT INTO items (id, name) VALUES (5556, 'Redridge Relic')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (5556, 'npc', 344)")
+        # Own-zone-completable foreign quest item (drops in both Redridge & Westfall)
+        db.conn.execute("INSERT INTO items (id, name) VALUES (2296, 'Great Goretusk Snout')")
+        db.conn.execute("INSERT INTO item_drops (item_id, source_type, source_id) VALUES (2296, 'npc', 547)")
+
+        # Main in-zone quest
+        db.add_quest(
+            100, "Clear the Mine", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=14, xp=800,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            objectives=[("creature", 1426, "Kill Riverpaw Miner")],
+        )
+        # 1. Standalone foreign-zone objective (Humble Beginnings)
+        db.add_quest(
+            399, "Humble Beginnings", ui_map_id=1453, zone_or_sort=1519,
+            required_level=10, quest_level=15, xp=1050,
+            starters=[("npc", 1646)], finishers=[("npc", 1646)],
+            objectives=[("item", 2998, None)],
+        )
+        # 2. Multi-objective foreign-zone quest sharing target NPC with in-zone camp
+        db.add_quest(
+            500, "Relics of the Mines", ui_map_id=1453, zone_or_sort=1519,
+            required_level=10, quest_level=15, xp=1000,
+            starters=[("npc", 1646)], finishers=[("npc", 1646)],
+            objectives=[("item", 5555, None), ("item", 5556, None)],
+        )
+        # 3. Foreign-zone quest whose objective also spawns in its own zone (Redridge) -> must be excluded
+        db.add_quest(
+            92, "Redridge Goulash", ui_map_id=1433, zone_or_sort=44,
+            required_level=15, quest_level=18, xp=1350,
+            starters=[("npc", 344)], finishers=[("npc", 344)],
+            objectives=[("item", 2296, None)],
+        )
+        db.close()
+
+        for solver_name in ("sop", "greedy"):
+            guide = compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"fz_{solver_name}",
+                title=f"Foreign Objs ({solver_name})",
+                accumulate_dungeons=False,
+                include_cross_zone_pickups=False,
+                solver=solver_name,
+            )
+            steps = guide["steps"]
+            self.assertEqual([s["id"] for s in steps], [f"s{i:03d}" for i in range(1, len(steps) + 1)])
+
+            # q=399 must be a standalone conditional complete step gated by questsActive={399}
+            q399_steps = [
+                s for s in steps
+                if any(t.get("questId") == 399 and t["type"] == "complete" for t in s["tasks"])
+            ]
+            self.assertEqual(len(q399_steps), 1)
+            self.assertEqual(q399_steps[0]["title"], "Humble Beginnings")
+            self.assertEqual(len(q399_steps[0]["tasks"]), 1)
+            t399 = q399_steps[0]["tasks"][0]
+            self.assertEqual(t399["onlyIf"], {"questsActive": [399]})
+            self.assertNotIn("optional", t399)
+            self.assertNotIn("objIndex", t399)
+            self.assertAlmostEqual(t399["waypoint"]["x"], 0.3624, places=3)
+            self.assertAlmostEqual(t399["waypoint"]["y"], 0.5452, places=3)
+
+            # q=500 obj 1 must merge into the Riverpaw Miner camp step with objIndex=1
+            q100_camp = next(
+                s for s in steps
+                if any(t.get("questId") == 100 and t["type"] == "complete" for t in s["tasks"])
+            )
+            t500_list = [t for t in q100_camp["tasks"] if t.get("questId") == 500]
+            self.assertEqual(len(t500_list), 1)
+            self.assertEqual(t500_list[0]["objIndex"], 1)
+            self.assertEqual(t500_list[0]["onlyIf"], {"questsActive": [500]})
+
+            # q=92 (already completable in its own zone) must be excluded
+            all_qids = {t.get("questId") for s in steps for t in s["tasks"]}
+            self.assertNotIn(92, all_qids)
+
+        # Opt-out flag disables foreign-zone objectives cleanly
+        guide_off = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="fz_off",
+            title="Foreign Objs Off",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        all_qids_off = {t.get("questId") for s in guide_off["steps"] for t in s["tasks"]}
+        self.assertNotIn(399, all_qids_off)
+        self.assertNotIn(500, all_qids_off)
+
+    def test_multi_zone_sop_auto_splits_on_level_wall(self) -> None:
+        """Multi-zone SOP naturally splits Zone A -> Zone B -> Zone A when Zone A hits a level wall."""
+        DARKSHORE_MAP_ID = 1439
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "multi_zone.sqlite")
+
+        # Zone A (Westfall, 1436): 1 low-level quest + 1 high-level quest (req=15, qlvl=19)
+        db.add_npc(101, "Westfall Hub", [(WESTFALL_MAP_ID, 0.56, 0.52)], area_id=40)
+        db.add_npc(102, "Westfall Boar", [(WESTFALL_MAP_ID, 0.52, 0.48)], friendly="H", area_id=40)
+        db.add_npc(103, "Old Murk-Eye", [(WESTFALL_MAP_ID, 0.30, 0.76)], friendly="H", area_id=40)
+
+        db.add_quest(
+            1, "Early Westfall",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=10, xp=7000,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+            objectives=[("creature", 102, "Kill Boar")],
+        )
+        db.add_quest(
+            2, "Late Westfall Menace",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=15, quest_level=19, xp=2000,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+            objectives=[("creature", 103, "Kill Old Murk-Eye")],
+        )
+
+        # Zone B (Darkshore, 1439): mid-level quests that level the player from 11 -> 15
+        db.add_npc(201, "Auberdine Hub", [(DARKSHORE_MAP_ID, 0.36, 0.45)], area_id=148)
+        db.add_npc(202, "Darkshore Crawler", [(DARKSHORE_MAP_ID, 0.38, 0.48)], friendly="H", area_id=148)
+        for qid, qlvl in [(10, 11), (11, 12), (12, 13), (13, 14)]:
+            db.add_quest(
+                qid, f"Darkshore Quest {qid}",
+                ui_map_id=DARKSHORE_MAP_ID, zone_or_sort=148,
+                required_level=11, quest_level=qlvl, xp=8000,
+                starters=[("npc", 201)], finishers=[("npc", 201)],
+                objectives=[("creature", 202, f"Kill Crawler {qid}")],
+            )
+        db.close()
+
+        guides = compiler.compile_multi_zone_guides(
+            db_path=db.path,
+            map_ids=[WESTFALL_MAP_ID, DARKSHORE_MAP_ID],
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id_prefix="alliance_wf_ds",
+            next_guide="alliance_deadmines",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            start_map_id=WESTFALL_MAP_ID,
+            ils_iterations=4,
+        )
+
+        # Must auto-split into 3 parts: Westfall Part 1 -> Darkshore -> Westfall Part 2
+        self.assertEqual(len(guides), 3)
+        self.assertIn("Westfall Part 1", guides[0]["title"])
+        self.assertIn("Darkshore", guides[1]["title"])
+        self.assertIn("Westfall Part 2", guides[2]["title"])
+
+        # nextGuide chain must link p1 -> p2 -> p3 -> alliance_deadmines
+        self.assertEqual(guides[0]["nextGuide"], guides[1]["id"])
+        self.assertEqual(guides[1]["nextGuide"], guides[2]["id"])
+        self.assertEqual(guides[2]["nextGuide"], "alliance_deadmines")
+
+        # Boundary travel steps on parts 1 and 2, none on final part
+        self.assertEqual(guides[0]["steps"][-1]["title"], "Travel to Darkshore")
+        self.assertEqual(guides[1]["steps"][-1]["title"], "Travel to Westfall")
+        self.assertNotIn("Travel to", guides[2]["steps"][-1]["title"])
+
+        # Verify quest placement across the split
+        p1_qids = {t.get("questId") for s in guides[0]["steps"] for t in s["tasks"] if t.get("questId")}
+        p2_qids = {t.get("questId") for s in guides[1]["steps"] for t in s["tasks"] if t.get("questId")}
+        p3_qids = {t.get("questId") for s in guides[2]["steps"] for t in s["tasks"] if t.get("questId")}
+        self.assertEqual(p1_qids, {1})
+        self.assertEqual(p2_qids, {10, 11, 12, 13})
+        self.assertEqual(p3_qids, {2})
+
+        # All emitted guides must produce valid Lua
+        for g in guides:
+            lua_src = compiler.emit_lua(g)
+            self.assertIn(g["id"], lua_src)
+
+    def test_external_prereq_preserved_and_chain_gated(self) -> None:
+        """Quests whose prerequisite is outside the zone keep questsCompleted and gate follow-ups on questsActive."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "ext_prereq.sqlite")
+
+        db.add_npc(234, "Darkshire Clerk", [(WESTFALL_MAP_ID, 0.53, 0.53)], friendly="A")
+        db.add_npc(999, "Elwynn Courier", [(1429, 0.42, 0.65)], friendly="A")
+        db.add_npc(1426, "Riverpaw Miner", [(WESTFALL_MAP_ID, 0.30, 0.52)], friendly=None)
+
+        # Normal in-zone quest
+        db.add_quest(
+            100, "In-Zone Starter", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=12, xp=800,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            objectives=[("creature", 1426, "Kill Riverpaw Miner")],
+        )
+        # Out-of-zone bridge quest (Elwynn -> Westfall, not loadable in single-zone Westfall)
+        db.add_quest(
+            78, "Stalvan Bridge", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=12, xp=500,
+            starters=[("npc", 999)], finishers=[("npc", 234)],
+        )
+        # In-zone continuation depending on out-of-zone Q78, plus follow-up Q80
+        db.add_quest(
+            79, "Stalvan Return", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=12, xp=400,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            prereq_single=[78],
+        )
+        db.add_quest(
+            80, "Stalvan Finale", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=12, xp=600,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            prereq_single=[79],
+        )
+        db.close()
+
+        for solver_name in ("sop", "greedy"):
+            guide = compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"ext_{solver_name}",
+                title=f"External Prereq ({solver_name})",
+                accumulate_dungeons=False,
+                include_cross_zone_pickups=False,
+                include_foreign_zone_objectives=False,
+                solver=solver_name,
+            )
+            tasks = [t for s in guide["steps"] for t in s["tasks"]]
+            t79_acc = next(t for t in tasks if t.get("questId") == 79 and t["type"] == "accept")
+            t79_trn = next(t for t in tasks if t.get("questId") == 79 and t["type"] == "turnin")
+            t80_acc = next(t for t in tasks if t.get("questId") == 80 and t["type"] == "accept")
+            t80_trn = next(t for t in tasks if t.get("questId") == 80 and t["type"] == "turnin")
+
+            # Q79 must retain its external prereq [78] on accept and gate turnin on questsActive
+            self.assertEqual((t79_acc.get("onlyIf") or {}).get("questsCompleted"), [78])
+            self.assertEqual((t79_trn.get("onlyIf") or {}).get("questsActive"), [79])
+            # Downstream Q80 must gate accept on [79] and turnin on questsActive=[80]
+            self.assertEqual((t80_acc.get("onlyIf") or {}).get("questsCompleted"), [79])
+            self.assertEqual((t80_trn.get("onlyIf") or {}).get("questsActive"), [80])
+
+    def test_foreign_tagged_cross_zone_pickup_discovered(self) -> None:
+        """Cross-zone delivery tagged to another zone is still attached if it starts here with met prereqs."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "foreign_cz.sqlite")
+
+        db.add_npc(234, "Watcher", [(WESTFALL_MAP_ID, 0.53, 0.53)], friendly="A")
+        db.add_npc(1426, "Defias Thug", [(WESTFALL_MAP_ID, 0.30, 0.52)], friendly=None)
+        db.add_npc(4961, "Stormwind Envoy", [(1453, 0.60, 0.60)], friendly="A")
+
+        db.add_quest(
+            1244, "The Missing Diplomat (In-Zone)", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=14, xp=800,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            objectives=[("creature", 1426, "Kill Defias Thug")],
+        )
+        # Tagged to Stormwind (1453), but starts in Westfall at NPC 234 and turns in at Stormwind
+        db.add_quest(
+            1245, "The Missing Diplomat", ui_map_id=1453, zone_or_sort=1519,
+            required_level=10, quest_level=14, xp=500,
+            starters=[("npc", 234)], finishers=[("npc", 4961)],
+            prereq_single=[1244],
+        )
+        db.close()
+
+        guide = compiler.compile_zone_guide(
+            db_path=db.path,
+            map_id=WESTFALL_MAP_ID,
+            faction="Alliance",
+            race=None,
+            min_level=10,
+            max_level=20,
+            guide_id="fcz_sop",
+            title="Foreign-Tagged Cross-Zone Pickup",
+            accumulate_dungeons=False,
+            include_foreign_zone_objectives=False,
+            solver="sop",
+        )
+        tasks = [t for s in guide["steps"] for t in s["tasks"]]
+        t1245 = [t for t in tasks if t.get("questId") == 1245 and t["type"] == "accept"]
+        self.assertEqual(len(t1245), 1)
+        self.assertTrue(t1245[0].get("optional"))
+        self.assertEqual(t1245[0]["label"], "Accept [The Missing Diplomat] (Stormwind City)")
+        self.assertEqual((t1245[0].get("onlyIf") or {}).get("questsCompleted"), [1244])
+
+    def test_multi_zone_cross_map_chain_end_to_end(self) -> None:
+        """Multi-zone SOP loads cross-map bridge quests and routes a Stalvan-style chain in full order."""
+        DUSKWOOD_MAP_ID = 1431
+        ELWYNN_MAP_ID = 1429
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "stalvan_mz.sqlite")
+
+        db.add_npc(263, "Lord Ello", [(DUSKWOOD_MAP_ID, 0.72, 0.46)], friendly="A", area_id=10)
+        db.add_npc(295, "Marshal Dughan", [(ELWYNN_MAP_ID, 0.42, 0.65)], friendly="A", area_id=12)
+        db.add_npc(400, "Elwynn Informant", [(ELWYNN_MAP_ID, 0.45, 0.60)], friendly=None, area_id=12)
+
+        # Q66: Duskwood -> Duskwood
+        db.add_quest(
+            66, "Stalvan Part 1", ui_map_id=DUSKWOOD_MAP_ID, zone_or_sort=10,
+            required_level=18, quest_level=22, xp=500,
+            starters=[("npc", 263)], finishers=[("npc", 263)],
+        )
+        # Q69: Duskwood -> Elwynn (cross-map delivery)
+        db.add_quest(
+            69, "Stalvan Part 2", ui_map_id=DUSKWOOD_MAP_ID, zone_or_sort=10,
+            required_level=18, quest_level=22, xp=800,
+            starters=[("npc", 263)], finishers=[("npc", 295)],
+            prereq_single=[66],
+        )
+        # Q78: Elwynn -> Duskwood (with objective in Elwynn)
+        db.add_quest(
+            78, "Stalvan Part 3", ui_map_id=DUSKWOOD_MAP_ID, zone_or_sort=10,
+            required_level=18, quest_level=22, xp=1200,
+            starters=[("npc", 295)], finishers=[("npc", 263)],
+            objectives=[("creature", 400, "Question Elwynn Informant")],
+            prereq_single=[69],
+        )
+        # Q79: Duskwood -> Duskwood (depends on cross-map Q78)
+        db.add_quest(
+            79, "Stalvan Part 4", ui_map_id=DUSKWOOD_MAP_ID, zone_or_sort=10,
+            required_level=18, quest_level=22, xp=1500,
+            starters=[("npc", 263)], finishers=[("npc", 263)],
+            prereq_single=[78],
+        )
+        db.close()
+
+        guides = compiler.compile_multi_zone_guides(
+            db_path=db.path,
+            map_ids=[DUSKWOOD_MAP_ID, ELWYNN_MAP_ID],
+            faction="Alliance",
+            race=None,
+            min_level=18,
+            max_level=30,
+            guide_id_prefix="alliance_stalvan_test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=True,
+            include_foreign_zone_objectives=True,
+            start_map_id=DUSKWOOD_MAP_ID,
+            ils_iterations=2,
+        )
+
+        # Flatten all quest tasks in execution order across parts
+        seq = [
+            (t["type"], t["questId"], (t.get("waypoint") or s.get("waypoint") or {}).get("mapId"))
+            for g in guides
+            for s in g["steps"]
+            for t in s["tasks"]
+            if t.get("questId") in {66, 69, 78, 79}
+        ]
+        # Every quest in the chain must be accepted and turned in, in strict precedence order
+        expected_order = [
+            ("accept", 66, DUSKWOOD_MAP_ID),
+            ("turnin", 66, DUSKWOOD_MAP_ID),
+            ("accept", 69, DUSKWOOD_MAP_ID),
+            ("turnin", 69, ELWYNN_MAP_ID),
+            ("accept", 78, ELWYNN_MAP_ID),
+            ("complete", 78, ELWYNN_MAP_ID),
+            ("turnin", 78, DUSKWOOD_MAP_ID),
+            ("accept", 79, DUSKWOOD_MAP_ID),
+            ("turnin", 79, DUSKWOOD_MAP_ID),
+        ]
+        self.assertEqual(seq, expected_order)
+
+        # Because Q78 is in-tour, Q79 turnin must NOT be gated on questsActive (not an external chain)
+        t79_trn = next(
+            t for g in guides for s in g["steps"] for t in s["tasks"]
+            if t.get("questId") == 79 and t["type"] == "turnin"
+        )
+        self.assertNotIn("questsActive", t79_trn.get("onlyIf") or {})
+
+    def test_class_quests_partitioned_without_distorting_tour(self) -> None:
+        """Class-gated quests attach post-routing with onlyIf.classes and never add steps to the main tour."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+
+        db_base = FixtureDB(Path(tmpdir.name) / "cls_base.sqlite")
+        db_base.add_npc(101, "Hub NPC", [(WESTFALL_MAP_ID, 0.56, 0.52)], friendly="A")
+        db_base.add_npc(102, "Boar", [(WESTFALL_MAP_ID, 0.45, 0.45)], friendly=None)
+        db_base.add_quest(
+            1, "Universal Quest", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=11, xp=500,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+            objectives=[("creature", 102, "Kill Boar")],
+        )
+        db_base.close()
+
+        db_with = FixtureDB(Path(tmpdir.name) / "cls_with.sqlite")
+        db_with.add_npc(101, "Hub NPC", [(WESTFALL_MAP_ID, 0.56, 0.52)], friendly="A")
+        db_with.add_npc(102, "Boar", [(WESTFALL_MAP_ID, 0.45, 0.45)], friendly=None)
+        db_with.add_npc(201, "Paladin Trainer", [(WESTFALL_MAP_ID, 0.80, 0.80)], friendly="A")
+        db_with.add_npc(202, "Far Undead", [(WESTFALL_MAP_ID, 0.10, 0.10)], friendly=None)
+        db_with.add_quest(
+            1, "Universal Quest", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=11, xp=500,
+            starters=[("npc", 101)], finishers=[("npc", 101)],
+            objectives=[("creature", 102, "Kill Boar")],
+        )
+        # Paladin-only quest (class mask 2) + follow-up inheriting class gate
+        db_with.add_quest(
+            2, "Tome of Divinity", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=-141,
+            required_level=10, quest_level=12, xp=600, required_classes=2,
+            starters=[("npc", 201)], finishers=[("npc", 201)],
+            objectives=[("creature", 202, "Slay Far Undead")],
+        )
+        db_with.add_quest(
+            3, "Tome Follow-up", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=-141,
+            required_level=10, quest_level=12, xp=400, required_classes=0,
+            starters=[("npc", 201)], finishers=[("npc", 201)],
+            prereq_single=[2],
+        )
+        db_with.close()
+
+        for solver_name in ("sop", "greedy"):
+            g_base = compiler.compile_zone_guide(
+                db_path=db_base.path, map_id=WESTFALL_MAP_ID, faction="Alliance", race=None,
+                min_level=10, max_level=20, guide_id=f"cls_base_{solver_name}",
+                title=f"Class Base ({solver_name})", accumulate_dungeons=False,
+                include_cross_zone_pickups=False, include_foreign_zone_objectives=False,
+                solver=solver_name,
+            )
+            g_with = compiler.compile_zone_guide(
+                db_path=db_with.path, map_id=WESTFALL_MAP_ID, faction="Alliance", race=None,
+                min_level=10, max_level=20, guide_id=f"cls_with_{solver_name}",
+                title=f"Class With ({solver_name})", accumulate_dungeons=False,
+                include_cross_zone_pickups=False, include_foreign_zone_objectives=False,
+                solver=solver_name,
+            )
+            # Adding far-away class quests must not add steps or shift main waypoints
+            self.assertEqual(len(g_with["steps"]), len(g_base["steps"]))
+            self.assertEqual(
+                [s.get("waypoint") for s in g_with["steps"]],
+                [s.get("waypoint") for s in g_base["steps"]],
+            )
+            for qid in (2, 3):
+                q_tasks = [t for s in g_with["steps"] for t in s["tasks"] if t.get("questId") == qid]
+                self.assertGreaterEqual(len(q_tasks), 2)
+                for t in q_tasks:
+                    self.assertEqual((t.get("onlyIf") or {}).get("classes"), ["Paladin"])
+
+    def test_ingest_lua_map_and_ui_map_inference(self) -> None:
+        """iter_lua_map handles 1-based JSON arrays (Dun Morogh area_id=1) and infer_quest_ui_maps honors allowlist."""
+        import importlib.util
+        ingest_path = Path(__file__).resolve().parents[1] / "ingest" / "ingest.py"
+        spec = importlib.util.spec_from_file_location("forever_ingest", ingest_path)
+        assert spec and spec.loader
+        ingest_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ingest_mod)
+
+        # 1. iter_lua_map handles both dict and 1-based list (area_id=1)
+        self.assertEqual(ingest_mod.iter_lua_map([[[29.9, 71.2]]]), [(1, [[29.9, 71.2]])])
+        self.assertEqual(ingest_mod.iter_lua_map({"12": [[42.1, 65.9]]}), [(12, [[42.1, 65.9]])])
+        self.assertEqual(ingest_mod.iter_lua_map([]), [])
+
+        # 2. infer_quest_ui_maps infers class/camping/profession quests but skips holidays/special
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(ingest_mod.SCHEMA_SQL)
+        cur = conn.cursor()
+        # Outdoor Elwynn (1429) vs Capital Stormwind (1453)
+        cur.execute("INSERT INTO npc_spawns VALUES (10, 12, 1429, 0.42, 0.65, NULL)")
+        cur.execute("INSERT INTO npc_spawns VALUES (11, 1519, 1453, 0.50, 0.50, NULL)")
+        # Q1: Class quest (-141) starting & finishing in Elwynn -> inferred 1429
+        cur.execute(
+            "INSERT INTO quests (id, name, faction, zone_or_sort, ui_map_id, ui_map_source, xp) VALUES (1, 'Paladin Trial', 'Alliance', -141, NULL, NULL, 500)"
+        )
+        cur.execute("INSERT INTO quest_starters VALUES (1, 'npc', 10)")
+        cur.execute("INSERT INTO quest_finishers VALUES (1, 'npc', 10)")
+        # Q2: Cross-zone Camping (-666) starting in Elwynn (1429), finishing in Stormwind (1453) -> inferred 1429 (starter)
+        cur.execute(
+            "INSERT INTO quests (id, name, faction, zone_or_sort, ui_map_id, ui_map_source, xp) VALUES (2, 'Camping 101', 'Alliance', -666, NULL, NULL, 300)"
+        )
+        cur.execute("INSERT INTO quest_starters VALUES (2, 'npc', 10)")
+        cur.execute("INSERT INTO quest_finishers VALUES (2, 'npc', 11)")
+        # Q3: Holiday/Special (-284) -> must stay NULL
+        cur.execute(
+            "INSERT INTO quests (id, name, faction, zone_or_sort, ui_map_id, ui_map_source, xp) VALUES (3, 'Childrens Week', 'Alliance', -284, NULL, NULL, 500)"
+        )
+        cur.execute("INSERT INTO quest_starters VALUES (3, 'npc', 11)")
+        cur.execute("INSERT INTO quest_finishers VALUES (3, 'npc', 11)")
+
+        count = ingest_mod.infer_quest_ui_maps(cur)
+        self.assertEqual(count, 2)
+        rows = dict(cur.execute("SELECT id, ui_map_id || ':' || COALESCE(ui_map_source, 'NULL') FROM quests").fetchall())
+        self.assertEqual(rows[1], "1429:inferred")
+        self.assertEqual(rows[2], "1429:inferred")
+        self.assertIsNone(cur.execute("SELECT ui_map_id FROM quests WHERE id = 3").fetchone()[0])
+        conn.close()
+
+    def test_multi_point_object_quest_not_merged_with_kill_camp(self) -> None:
+        """Multi-point fixed-object quests (e.g. 3 scattered chests/boxes) must not merge into a nearby kill camp."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "multi_obj_merge.sqlite")
+
+        db.add_npc(10, "Hub NPC", [(WESTFALL_MAP_ID, 0.25, 0.70)], friendly="A", area_id=40)
+        db.add_npc(20, "Frostmane Troll Whelp", [(WESTFALL_MAP_ID, 0.2630, 0.7960)], friendly=None, area_id=40)
+        for oid, oname, ox, oy, iid in [
+            (301, "Felix's Box", 0.2088, 0.7607, 401),
+            (302, "Felix's Chest", 0.2278, 0.8000, 402),
+            (303, "Felix's Bucket of Bolts", 0.2633, 0.7928, 403),
+        ]:
+            db.conn.execute(
+                "INSERT INTO objects (id, name, zone_id, ui_map_id) VALUES (?, ?, 40, ?)",
+                (oid, oname, WESTFALL_MAP_ID),
+            )
+            db.conn.execute(
+                "INSERT INTO object_spawns (object_id, area_id, ui_map_id, x, y) VALUES (?, 40, ?, ?, ?)",
+                (oid, WESTFALL_MAP_ID, ox, oy),
+            )
+            db.conn.execute("INSERT INTO items (id, name) VALUES (?, ?)", (iid, oname))
+            db.conn.execute(
+                "INSERT INTO item_drops (item_id, source_type, source_id) VALUES (?, 'object', ?)",
+                (iid, oid),
+            )
+
+        db.add_quest(
+            182, "The Troll Cave",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=4, xp=360,
+            starters=[("npc", 10)], finishers=[("npc", 10)],
+            objectives=[("npc", 20, "Frostmane Troll Whelp")],
+        )
+        db.add_quest(
+            3361, "A Refugee's Quandary",
+            ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=1, quest_level=3, xp=250,
+            starters=[("npc", 10)], finishers=[("npc", 10)],
+            objectives=[
+                ("item", 401, "Felix's Box"),
+                ("item", 402, "Felix's Chest"),
+                ("item", 403, "Felix's Bucket of Bolts"),
+            ],
+        )
+        db.conn.commit()
+
+        for solver_name in ("sop", "greedy"):
+            guide = compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=1,
+                max_level=10,
+                guide_id=f"multi_obj_{solver_name}",
+                title=f"Multi Obj ({solver_name})",
+                accumulate_dungeons=False,
+                include_cross_zone_pickups=False,
+                include_foreign_zone_objectives=False,
+                solver=solver_name,
+            )
+            steps = guide["steps"]
+            q3361_steps = [
+                s for s in steps
+                if any(t.get("questId") == 3361 and t["type"] == "complete" for t in s["tasks"])
+            ]
+            self.assertEqual(len(q3361_steps), 1, f"{solver_name}: expected standalone q=3361 complete step")
+            complete_qids = {t.get("questId") for t in q3361_steps[0]["tasks"] if t["type"] == "complete"}
+            self.assertEqual(
+                complete_qids, {3361},
+                f"{solver_name}: q=3361 must not merge with q=182 kill camp, got {complete_qids}",
+            )
+        db.conn.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,10 @@
+{
+  "1426": [
+    {
+      "name": "Anvilmar",
+      "bbox": [0.275, 0.655, 0.310, 0.725],
+      "sealed": true,
+      "note": "Merge indoor Anvilmar NPCs (Alamar Grimm, Felix Whindlebolt, Durnan Furcutter, class trainers) with front-door NPCs (Sten Stoutarm, Balir Frosthammer)."
+    }
+  ]
+}

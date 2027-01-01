@@ -1,0 +1,92 @@
+{
+  "guides": [
+    {
+      "kind": "zone",
+      "id": "alliance_elwynn_01_12",
+      "title": "Elwynn Forest (1-12)",
+      "map_id": 1429,
+      "faction": "Alliance",
+      "race": "Human",
+      "min_level": 1,
+      "max_level": 12
+    },
+    {
+      "kind": "zone",
+      "id": "alliance_zephras_01_12",
+      "title": "Zephras Isle (1-12)",
+      "map_id": 2521,
+      "faction": "Alliance",
+      "min_level": 1,
+      "max_level": 12
+    },
+    {
+      "kind": "zone",
+      "id": "alliance_westfall_10_20",
+      "title": "Westfall (10-20)",
+      "map_id": 1436,
+      "faction": "Alliance",
+      "min_level": 10,
+      "max_level": 20
+    },
+    {
+      "kind": "zone",
+      "id": "alliance_duskwood_18_30",
+      "title": "Duskwood (18-30)",
+      "map_id": 1431,
+      "faction": "Alliance",
+      "min_level": 18,
+      "max_level": 30
+    },
+    {
+      "kind": "zone",
+      "id": "alliance_duskwood_18_30_ah",
+      "title": "Duskwood (18-30, AH)",
+      "map_id": 1431,
+      "faction": "Alliance",
+      "min_level": 18,
+      "max_level": 30,
+      "allow_ah": true
+    },
+    {
+      "kind": "dungeon",
+      "id": "alliance_dungeon_the_deadmines",
+      "dungeon": "Deadmines",
+      "faction": "Alliance"
+    },
+    {
+      "kind": "zone",
+      "id": "horde_tirisfal_01_12",
+      "title": "Tirisfal Glades (1-12)",
+      "map_id": 1420,
+      "faction": "Horde",
+      "min_level": 1,
+      "max_level": 12
+    },
+    {
+      "kind": "dungeon",
+      "id": "horde_dungeon_wailing_caverns",
+      "dungeon": "Wailing Caverns",
+      "faction": "Horde"
+    },
+    {
+      "kind": "zone",
+      "id": "alliance_gnome_warlock_01_15",
+      "map_ids": [1426, 1432, 1455],
+      "faction": "Alliance",
+      "race": "Gnome",
+      "class": "Warlock",
+      "min_level": 1,
+      "max_level": 15,
+      "next_guide": "alliance_gnome_warlock_hall_of_thanes"
+    },
+    {
+      "kind": "dungeon",
+      "id": "alliance_gnome_warlock_hall_of_thanes",
+      "title": "The Hall of Thanes (Gnome Warlock, 9-16)",
+      "dungeon": "Hall of Thanes",
+      "faction": "Alliance",
+      "race": "Gnome",
+      "class": "Warlock"
+    }
+  ]
+}
