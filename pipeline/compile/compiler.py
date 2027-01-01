@@ -3510,6 +3510,9 @@ def compile_zone_guide(
             for dp in dungeon_pickups:
                 if dp["questId"] in picked_dungeon_qids:
                     continue
+                req_done = (dp.get("onlyIf") or {}).get("questsCompleted") or ()
+                if any(pid in quests and pid not in completed for pid in req_done):
+                    continue
                 if dist(dp["pos"], hub_pos) <= HUB_MERGE_DIST:
                     dt_task: dict[str, Any] = {
                         "type": "accept",

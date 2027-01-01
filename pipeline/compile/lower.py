@@ -491,6 +491,9 @@ def lower_tour_to_guide(
                 for dp in dungeon_pickups:
                     if dp["questId"] in picked_dungeon_qids:
                         continue
+                    req_done = (dp.get("onlyIf") or {}).get("questsCompleted") or ()
+                    if any(pid in quests and pid not in completed_qids for pid in req_done):
+                        continue
                     if hub_matches_point(
                         map_id,
                         hub_pos,

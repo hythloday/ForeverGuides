@@ -2702,6 +2702,80 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
         m_clique = evaluate_tour(g, tour_clique, start_level=5)
         self.assertLess(m_clique.work_sec, m_chain.work_sec)
 
+    def test_dungeon_pickup_waits_for_in_zone_prereq_turnin(self) -> None:
+        """Opportunistic dungeon pickups wait until in-zone questsCompleted prereqs turn in, while external prereqs still attach."""
+        tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmpdir.cleanup)
+        db = FixtureDB(Path(tmpdir.name) / "dungeon_pickup_prereq.sqlite")
+
+        db.conn.execute(
+            "INSERT INTO dungeons (area_id, name, parent_area_id, entrance_area_id, entrance_ui_map_id, entrance_x, entrance_y) "
+            "VALUES (1581, 'The Deadmines', 40, 40, ?, 0.42, 0.72)",
+            (WESTFALL_MAP_ID,),
+        )
+        db.conn.execute(
+            "INSERT INTO dungeon_area_aliases (alias_area_id, dungeon_area_id) VALUES (1581, 1581)"
+        )
+        db.add_npc(234, "Gryan Stoutmantle", [(WESTFALL_MAP_ID, 0.563, 0.475)], friendly="A", npc_flags=2)
+        db.add_npc(500, "Defias Traitor", [(WESTFALL_MAP_ID, 0.350, 0.650)], friendly=None, npc_flags=0)
+
+        # In-zone prereq quest: accept at Gryan (visit 1), kill mob, turn in at Gryan (visit 2)
+        db.add_quest(
+            155, "The Defias Brotherhood", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=40,
+            required_level=10, quest_level=14, xp=1000,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            objectives=[("creature", 500, None)],
+        )
+        # Dungeon quest requiring in-zone prereq 155
+        db.add_quest(
+            166, "The Defias Brotherhood (VanCleef)", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=1581,
+            required_level=14, quest_level=18, xp=2000,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            prereq_single=[155],
+        )
+        # Dungeon quest requiring an external out-of-zone prereq 9999 (should still attach opportunistically)
+        db.add_quest(
+            200, "External Dungeon Quest", ui_map_id=WESTFALL_MAP_ID, zone_or_sort=1581,
+            required_level=14, quest_level=18, xp=2000,
+            starters=[("npc", 234)], finishers=[("npc", 234)],
+            prereq_single=[9999],
+        )
+        db.conn.commit()
+
+        for solver_mode in ("sop", "greedy"):
+            guide = compiler.compile_zone_guide(
+                db_path=db.path,
+                map_id=WESTFALL_MAP_ID,
+                faction="Alliance",
+                race=None,
+                min_level=10,
+                max_level=20,
+                guide_id=f"dungeon_prereq_{solver_mode}",
+                title=f"Dungeon Prereq ({solver_mode})",
+                accumulate_dungeons=True,
+                include_cross_zone_pickups=False,
+                include_foreign_zone_objectives=False,
+                solver=solver_mode,
+            )
+            flat = [(si, ti, t) for si, s in enumerate(guide["steps"]) for ti, t in enumerate(s["tasks"])]
+            turnin_155 = next((si, ti) for si, ti, t in flat if t["type"] == "turnin" and t.get("questId") == 155)
+            accept_166 = next((si, ti) for si, ti, t in flat if t["type"] == "accept" and t.get("questId") == 166)
+            accept_200 = next((si, ti) for si, ti, t in flat if t["type"] == "accept" and t.get("questId") == 200)
+
+            self.assertEqual(
+                accept_166[0], turnin_155[0],
+                f"[{solver_mode}] Dungeon pickup 166 must attach on the hub visit where prereq 155 turns in",
+            )
+            self.assertGreater(
+                accept_166, turnin_155,
+                f"[{solver_mode}] Dungeon pickup 166 must appear after prereq 155 turn-in",
+            )
+            self.assertLess(
+                accept_200[0], turnin_155[0],
+                f"[{solver_mode}] External-prereq dungeon pickup 200 should still attach on first hub visit",
+            )
+        db.conn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
