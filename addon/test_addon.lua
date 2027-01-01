@@ -708,7 +708,7 @@ state.mapId = 1436
 state.x = 0.5642
 state.y = 0.4762
 state.completed = {}
-state.active = { [36] = true, [65] = true }
+state.active = { [65] = true }
 state.objectives = {}
 ForeverGuideCharDB.manualDone = { ["alliance_westfall_10_20:s001:99"] = true }
 function UnitXPMax(_) return 20800 end
@@ -743,7 +743,7 @@ assert(report:find("ManualDone keys: s001:99"), "Report missing manualDone keys"
 state.completed[36] = true
 state.completed[151] = true
 local reportS2 = ns.BuildDebugReport()
-assert(reportS2:find("Step: s002"), "Expected s002 active after completing s001")
+assert(not reportS2:find("Step: s001"), "Expected guide to advance past s001 after completing q=36")
 assert(reportS2:find("Preceding Steps"), "Expected preceding steps section when activeIdx > 1")
 assert(reportS2:find("s001"), "Expected s001 listed in preceding steps")
 
@@ -813,18 +813,21 @@ assert(wellTarget2 and math.abs(wellTarget2.x - 0.4608) < 0.001 and math.abs(wel
 assert(wellTarget2.label == "Loot Molsen Farm Water Sample", "Expected Molsen Farm effort objective label, got " .. tostring(wellTarget2.label))
 assert(wellTrace2.branch == "single_incomplete_task_objective" and wellTrace2.objectiveIndex == 2)
 
--- Verify Westfall merged Murloc step resolves to "Kill Murlocs" instead of "Westfall Stew (+2 merged)"
+-- Verify Westfall merged Murloc step resolves to "Kill Murlocs" instead of "Captain Sander's Hidden Treasure (+1 merged)"
 local wfMurlocStep = nil
 for _, st in ipairs(wfGuide.steps) do
-  if st.id == "s015" then wfMurlocStep = st; break end
+  for _, t in ipairs(st.tasks) do
+    if t.questId == 136 and t.type == "accept" then wfMurlocStep = st; break end
+  end
+  if wfMurlocStep then break end
 end
-assert(wfMurlocStep ~= nil, "Expected Westfall s015 Murloc camp step")
+assert(wfMurlocStep ~= nil, "Expected Westfall Murloc camp step")
 state.level = 14
 state.completed = {}
 state.active = {}
 local murlocArrow = ns.ResolveArrowTarget(wfGuide, wfMurlocStep)
 assert(murlocArrow and murlocArrow.label == "Kill Murlocs",
-  "Expected 'Kill Murlocs' for Westfall s015, got " .. tostring(murlocArrow and murlocArrow.label))
+  "Expected 'Kill Murlocs' for Westfall Murloc camp step, got " .. tostring(murlocArrow and murlocArrow.label))
 
 -- 14. Verify onlyIf.skills gating (Engineering Precessive Autocognition Assembly q=92910 in Westfall)
 local engAcceptTask = nil
@@ -1123,13 +1126,15 @@ do
   assert(not done16 and status16 == string.format("0/1 - Kill Murlocs (0/%d max)", budget16),
     "Expected '(0/N max)' at Lvl 16, got " .. tostring(status16))
 
-  -- Make s015 the active step (by keeping Murloc Eye incomplete) and simulate killing Murloc NPCs
+  -- Make the Murloc camp step active (by keeping Longshore Murloc Gill incomplete) and simulate killing Murloc NPCs
   ForeverGuideCharDB.activeGuideId = wf.id
-  for i = 1, 14 do
+  for i = 1, #wf.steps do
+    if wf.steps[i] == s015 then break end
     for ti, _ in ipairs(wf.steps[i].tasks) do
       ForeverGuideCharDB.manualDone[ns.TaskKey(wf.id, wf.steps[i].id, ti)] = true
     end
   end
+  state.objectives[92744][1].finished = false
   state.objectives[38][2].finished = false
   assert(ns.RecordMobKill(999999) == false, "Unrelated NPC kill should not increment dropKills")
   local dropNpcId = mapTask.npcIds[1]
@@ -1144,8 +1149,9 @@ do
   assert(doneCap == true and statusCap == string.format("Cap reached (%d/%d)", budget16, budget16),
     "Expected auto-complete at kill cap, got done=" .. tostring(doneCap) .. " status=" .. tostring(statusCap))
 
-  -- Reset back to Lvl 19, 0 kills, Murloc Eye done for arrow/auto-advance checks
+  -- Reset back to Lvl 19, 0 kills, required Murloc tasks done for arrow/auto-advance checks
   state.level = 19
+  state.objectives[92744][1].finished = true
   state.objectives[38][2].finished = true
   ForeverGuideCharDB.dropKills = {}
   ForeverGuideCharDB.manualDone = {}
@@ -1231,18 +1237,24 @@ do
   ForeverGuideCharDB.manualDone = {}
   ForeverGuideCharDB.dropKills = {}
 
-  local sMurlocs = findStepById(wf, "s015")
-  assert(ns.FormatStepTitle(sMurlocs, wf.id) == "Kill Murlocs",
-    "Expected 'Kill Murlocs' for Westfall s015 summary title, got " .. tostring(ns.FormatStepTitle(sMurlocs, wf.id)))
-  local sGoretusks = findStepById(wf, "s003")
-  assert(ns.FormatStepTitle(sGoretusks, wf.id) == "Kill Goretusks",
-    "Expected 'Kill Goretusks' for Westfall s003 summary title, got " .. tostring(ns.FormatStepTitle(sGoretusks, wf.id)))
-  local sWell = findStepById(wf, "s007")
-  assert(ns.FormatStepTitle(sWell, wf.id) == "Use Molsen Farm Water Well",
-    "Expected 'Use Molsen Farm Water Well' for Westfall s007 summary title, got " .. tostring(ns.FormatStepTitle(sWell, wf.id)))
-  local sFootlocker = findStepById(wf, "s018")
-  assert(ns.FormatStepTitle(sFootlocker, wf.id) == "Interact with Captain's Footlocker",
-    "Expected object hub s018 summary title to use effort label, got " .. tostring(ns.FormatStepTitle(sFootlocker, wf.id)))
+  local sMurlocs = findStepByTask(wf, 136, "accept")
+  assert(sMurlocs and ns.FormatStepTitle(sMurlocs, wf.id) == "Kill Murlocs",
+    "Expected 'Kill Murlocs' for Westfall Murloc step summary title, got " .. tostring(sMurlocs and ns.FormatStepTitle(sMurlocs, wf.id)))
+  local sGoretusks = findStepByTask(wf, 22, "complete")
+  assert(sGoretusks and ns.FormatStepTitle(sGoretusks, wf.id) == "Kill Goretusks",
+    "Expected 'Kill Goretusks' for Westfall Goretusk step summary title, got " .. tostring(sGoretusks and ns.FormatStepTitle(sGoretusks, wf.id)))
+  local sWell = nil
+  for _, st in ipairs(wf.steps) do
+    for _, t in ipairs(st.tasks) do
+      if t.questId == 92742 and t.type == "complete" and t.objIndex == 2 then sWell = st; break end
+    end
+    if sWell then break end
+  end
+  assert(sWell and ns.FormatStepTitle(sWell, wf.id) == "Use Molsen Farm Water Well",
+    "Expected 'Use Molsen Farm Water Well' for Westfall well step summary title, got " .. tostring(sWell and ns.FormatStepTitle(sWell, wf.id)))
+  local sFootlocker = findStepByTask(wf, 136, "turnin")
+  assert(sFootlocker and ns.FormatStepTitle(sFootlocker, wf.id) == "Interact with Captain's Footlocker",
+    "Expected object hub summary title to use effort label, got " .. tostring(sFootlocker and ns.FormatStepTitle(sFootlocker, wf.id)))
 
   -- Dynamic narrowing on Elwynn s002 as tasks complete
   local elw = ns.guides["alliance_elwynn_01_12"]
@@ -1264,11 +1276,17 @@ do
 
   -- Static dungeon/special titles remain intact
   local dm = ns.guides["alliance_dungeon_the_deadmines"]
-  assert(ns.FormatStepTitle(findStepById(dm, "s001"), dm.id) == "Prep Hub: Shoni the Shilent")
-  assert(ns.FormatStepTitle(findStepById(dm, "s003"), dm.id) == "Train Class Skills (Optional)")
-  assert(ns.FormatStepTitle(findStepById(dm, "s009"), dm.id) == "Kill Defias Messenger")
-  assert(ns.FormatStepTitle(findStepById(dm, "s011"), dm.id) == "Run The Deadmines")
-  assert(ns.FormatStepTitle(findStepById(dm, "s012"), dm.id) == "Turn-in: Gryan Stoutmantle")
+  local function findStepByTitle(guide, title)
+    for _, st in ipairs(guide.steps) do
+      if st.title == title then return st end
+    end
+    return nil
+  end
+  assert(ns.FormatStepTitle(findStepByTitle(dm, "Prep Hub: Shoni the Shilent"), dm.id) == "Prep Hub: Shoni the Shilent")
+  assert(ns.FormatStepTitle(findStepByTitle(dm, "Train Class Skills (Optional)"), dm.id) == "Train Class Skills (Optional)")
+  assert(ns.FormatStepTitle(findStepByTitle(dm, "Prereq: The Defias Brotherhood"), dm.id) == "Kill Defias Messenger")
+  assert(ns.FormatStepTitle(findStepByTitle(dm, "Run The Deadmines"), dm.id) == "Run The Deadmines")
+  assert(ns.FormatStepTitle(findStepByTitle(dm, "Turn-in: Gryan Stoutmantle"), dm.id) == "Turn-in: Gryan Stoutmantle")
 end
 
 -- 20. Verify merged-camp multi-objective arrow resolution, label alignment, and keepDistance for specific-location loot
