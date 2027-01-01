@@ -1,0 +1,227 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-verify:
+    name: Build, Test, Diff & Package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository and QuestieDB submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify bundled PUC-Rio Lua 5.1 interpreter
+        run: |
+          chmod +x data/QuestieDB/tools/lua-binary/linux-x64/lua
+          LUA_BIN="$(python3 -c 'import sys; sys.path.insert(0, "pipeline"); import lua_env; print(lua_env.require_lua51())')"
+          echo "LUA_BIN=$LUA_BIN" >> "$GITHUB_ENV"
+          echo "Using Lua 5.1 interpreter: $LUA_BIN"
+          "$LUA_BIN" -v
+
+      - name: Run Python unit tests
+        run: |
+          python3 -m unittest -v pipeline/compile/test_compiler.py
+          python3 -m unittest -v pipeline/guide_eval/test_guide_eval.py
+          python3 -m unittest -v pipeline/test_release_tools.py
+
+      - name: Read QuestieDB submodule commit
+        id: submod
+        run: |
+          SHA="$(git -C data/QuestieDB rev-parse HEAD)"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "QuestieDB commit: $SHA"
+
+      - name: Cache Questie SQLite database
+        id: db-cache
+        uses: actions/cache@v4
+        with:
+          path: build/forever.sqlite
+          key: questiedb-sqlite-${{ runner.os }}-${{ hashFiles('pipeline/ingest/**') }}-${{ steps.submod.outputs.sha }}
+
+      - name: Create Questie SQLite database
+        if: ${{ steps.db-cache.outputs.cache-hit != 'true' }}
+        run: |
+          python3 pipeline/ingest/ingest.py --refresh --out build/forever.sqlite
+
+      - name: Recreate all guides
+        id: guides
+        env:
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          rm -rf build/guides addon/Guides build/metrics build/current_snapshot
+          python3 pipeline/build_guides.py \
+            --db build/forever.sqlite \
+            --metrics-dir build/metrics \
+            --jobs 4
+          python3 pipeline/format_release_notes.py snapshot-meta \
+            --guides-dir build/guides \
+            --metrics-dir build/metrics \
+            --db build/forever.sqlite \
+            --label "${HEAD_SHA:0:7}" \
+            --git-ref "$HEAD_SHA" \
+            --out-dir build/current_snapshot
+
+      - name: Run Lua 5.1 addon and telemetry tests
+        run: |
+          "$LUA_BIN" addon/test_addon.lua
+          "$LUA_BIN" addon/test_telemetry.lua
+
+      - name: Run guide invariant check
+        run: |
+          python3 pipeline/diff_guides.py check build/current_snapshot --db build/forever.sqlite \
+            > build/check_summary.txt 2>&1 || true
+          cat build/check_summary.txt
+
+      - name: Diff guides against baseline
+        id: diff
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/dist
+
+          BASE_REF=""
+          if [[ "$EVENT_NAME" == "pull_request" && -n "$PR_BASE_SHA" ]]; then
+            BASE_REF="$PR_BASE_SHA"
+          else
+            LATEST_TAG="$(git tag --list 'v*' --sort=-v:refname | head -n 1 || true)"
+            if [[ -n "$LATEST_TAG" && "$(git rev-parse "${LATEST_TAG}^{commit}")" != "$(git rev-parse HEAD)" ]]; then
+              BASE_REF="$LATEST_TAG"
+            elif [[ -n "$PUSH_BEFORE_SHA" && "$PUSH_BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+              BASE_REF="$PUSH_BEFORE_SHA"
+            fi
+          fi
+
+          if [[ -z "$BASE_REF" ]] || ! git cat-file -e "${BASE_REF}:guides.json" 2>/dev/null; then
+            echo "No comparable baseline ref with guides.json found; skipping guide diff."
+            exit 0
+          fi
+
+          DIFF_JSON="build/dist/guide-diff.json"
+          DIFF_HTML="build/dist/guide-diff.html"
+          echo "base_ref=$BASE_REF" >> "$GITHUB_OUTPUT"
+          echo "diff_json=$DIFF_JSON" >> "$GITHUB_OUTPUT"
+          echo "diff_html=$DIFF_HTML" >> "$GITHUB_OUTPUT"
+
+          python3 pipeline/diff_guides.py compare "ref:${BASE_REF}" build/current_snapshot \
+            --db build/forever.sqlite \
+            --jobs 4 \
+            --fail-on-error \
+            --json "$DIFF_JSON" \
+            --html "$DIFF_HTML" \
+            | tee build/diff_summary.txt
+
+      - name: Package addon and verify archive
+        run: |
+          python3 pipeline/package_addon.py --strict-toc
+          ZIP_PATH="$(ls -1 build/dist/ForeverGuide-*.zip | head -n 1)"
+          python3 - "$ZIP_PATH" <<'PY'
+          import sys, zipfile
+          zip_path = sys.argv[1]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = set(zf.namelist())
+              assert "ForeverGuide/ForeverGuide.toc" in names, "Missing ForeverGuide/ForeverGuide.toc in zip"
+              guides = [n for n in names if n.startswith("ForeverGuide/Guides/") and n.endswith(".lua")]
+              assert guides, "No compiled Lua guides found inside zip"
+              leaked_tests = [n for n in names if "test_" in n]
+              assert not leaked_tests, f"Dev test files leaked into zip: {leaked_tests}"
+              print(f"Verified {zip_path}: {len(names)} entries, {len(guides)} guides")
+          PY
+
+      - name: Write job summary
+        if: ${{ !cancelled() && steps.guides.outcome == 'success' }}
+        env:
+          BASE_REF: ${{ steps.diff.outputs.base_ref }}
+          DIFF_JSON: ${{ steps.diff.outputs.diff_json }}
+        run: |
+          ARGS=(
+            --mode summary
+            --db build/forever.sqlite
+            --out build/ci_summary.md
+          )
+          if [[ -n "$BASE_REF" ]]; then
+            ARGS+=(--previous-tag "$BASE_REF")
+          fi
+          if [[ -n "$DIFF_JSON" && -f "$DIFF_JSON" ]]; then
+            ARGS+=(--diff-json "$DIFF_JSON")
+          fi
+          if [[ -f build/diff_summary.txt ]]; then
+            ARGS+=(--diff-cli build/diff_summary.txt)
+          fi
+          if [[ -f build/check_summary.txt ]]; then
+            ARGS+=(--check-cli build/check_summary.txt)
+          fi
+          python3 pipeline/format_release_notes.py render "${ARGS[@]}"
+          cat build/ci_summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment guide diff on pull request
+        if: >-
+          ${{
+            !cancelled() &&
+            steps.guides.outcome == 'success' &&
+            github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            steps.diff.outputs.diff_json != ''
+          }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ steps.diff.outputs.base_ref }}
+          DIFF_JSON: ${{ steps.diff.outputs.diff_json }}
+        run: |
+          ARGS=(
+            --mode pr
+            --db build/forever.sqlite
+            --diff-json "$DIFF_JSON"
+            --out build/pr_comment.md
+          )
+          if [[ -n "$BASE_REF" ]]; then
+            ARGS+=(--previous-tag "$BASE_REF")
+          fi
+          if [[ -f build/diff_summary.txt ]]; then
+            ARGS+=(--diff-cli build/diff_summary.txt)
+          fi
+          python3 pipeline/format_release_notes.py render "${ARGS[@]}"
+
+          EXISTING_ID="$(gh api "repos/${REPO}/issues/${PR_NUMBER}/comments" --paginate \
+            --jq '.[] | select(.body | contains("<!-- foreverguide-diff-comment -->")) | .id' | head -n 1 || true)"
+          if [[ -n "$EXISTING_ID" ]]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${EXISTING_ID}" -F body=@build/pr_comment.md >/dev/null
+            echo "Updated existing PR diff comment #${EXISTING_ID}."
+          else
+            gh pr comment "$PR_NUMBER" --body-file build/pr_comment.md
+            echo "Posted new PR diff comment."
+          fi
+
+      - name: Upload build and diff artifacts
+        if: ${{ !cancelled() && steps.guides.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-build-${{ github.run_id }}
+          path: build/dist/*
+          retention-days: 14
+          if-no-files-found: warn

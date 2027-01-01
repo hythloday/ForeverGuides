@@ -1,0 +1,324 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump type (or 'custom' to use custom_version)
+        type: choice
+        required: true
+        default: patch
+        options:
+          - patch
+          - minor
+          - major
+          - custom
+      custom_version:
+        description: Explicit version when bump is 'custom' (e.g. 0.3.0)
+        type: string
+        required: false
+        default: ""
+      update_questiedb:
+        description: Update data/QuestieDB submodule to latest upstream before building
+        type: boolean
+        required: false
+        default: false
+      fail_on_invariant_regression:
+        description: Fail release if new guide invariant errors are introduced
+        type: boolean
+        required: false
+        default: true
+      draft:
+        description: Create GitHub Release as a draft for review before publishing
+        type: boolean
+        required: false
+        default: false
+      prerelease:
+        description: Mark GitHub Release as a pre-release
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Diff, Package & Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify release branch
+        env:
+          CURRENT_REF: ${{ github.ref }}
+        run: |
+          if [[ "$CURRENT_REF" != "refs/heads/main" ]]; then
+            echo "::error::Releases must be run from the 'main' branch (current ref: $CURRENT_REF)."
+            exit 1
+          fi
+
+      - name: Checkout repository and QuestieDB submodule
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Update QuestieDB submodule (optional)
+        if: ${{ inputs.update_questiedb }}
+        run: |
+          BEFORE_SHA="$(git -C data/QuestieDB rev-parse --short HEAD)"
+          git submodule update --remote data/QuestieDB
+          AFTER_SHA="$(git -C data/QuestieDB rev-parse --short HEAD)"
+          echo "QuestieDB submodule: ${BEFORE_SHA} -> ${AFTER_SHA}"
+
+      - name: Verify bundled PUC-Rio Lua 5.1 interpreter
+        run: |
+          chmod +x data/QuestieDB/tools/lua-binary/linux-x64/lua
+          LUA_BIN="$(python3 -c 'import sys; sys.path.insert(0, "pipeline"); import lua_env; print(lua_env.require_lua51())')"
+          echo "LUA_BIN=$LUA_BIN" >> "$GITHUB_ENV"
+          echo "Using Lua 5.1 interpreter: $LUA_BIN"
+          "$LUA_BIN" -v
+
+      - name: Bump version in ForeverGuide.toc
+        id: version
+        env:
+          BUMP_KIND: ${{ inputs.bump }}
+          CUSTOM_VERSION: ${{ inputs.custom_version }}
+        run: |
+          if [[ "$BUMP_KIND" == "custom" ]]; then
+            if [[ -z "$CUSTOM_VERSION" ]]; then
+              echo "::error::custom_version is required when bump is set to 'custom'."
+              exit 1
+            fi
+            python3 pipeline/bump_version.py --set "$CUSTOM_VERSION" --github-output "$GITHUB_OUTPUT"
+          else
+            python3 pipeline/bump_version.py --bump "$BUMP_KIND" --github-output "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run Python unit tests
+        run: |
+          python3 -m unittest -v pipeline/compile/test_compiler.py
+          python3 -m unittest -v pipeline/guide_eval/test_guide_eval.py
+          python3 -m unittest -v pipeline/test_release_tools.py
+
+      - name: Create Questie SQLite database
+        run: |
+          python3 pipeline/ingest/ingest.py --refresh --out build/forever.sqlite
+
+      - name: Recreate all guides
+        id: guides
+        env:
+          NEW_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          rm -rf build/guides addon/Guides build/metrics build/current_snapshot
+          python3 pipeline/build_guides.py \
+            --db build/forever.sqlite \
+            --metrics-dir build/metrics \
+            --jobs 4
+          python3 pipeline/format_release_notes.py snapshot-meta \
+            --guides-dir build/guides \
+            --metrics-dir build/metrics \
+            --db build/forever.sqlite \
+            --label "$NEW_TAG" \
+            --git-ref "$NEW_TAG" \
+            --out-dir build/current_snapshot
+
+      - name: Run Lua 5.1 addon and telemetry tests
+        run: |
+          "$LUA_BIN" addon/test_addon.lua
+          "$LUA_BIN" addon/test_telemetry.lua
+
+      - name: Run guide invariant check
+        run: |
+          python3 pipeline/diff_guides.py check build/current_snapshot --db build/forever.sqlite \
+            > build/check_summary.txt 2>&1 || true
+          cat build/check_summary.txt
+
+      - name: Diff guides against previous version
+        id: diff
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
+          NEW_TAG: ${{ steps.version.outputs.tag }}
+          FAIL_ON_REGRESSION: ${{ inputs.fail_on_invariant_regression }}
+        run: |
+          set -euo pipefail
+          mkdir -p build/dist
+
+          if [[ -z "$PREVIOUS_TAG" ]]; then
+            echo "No previous version tag found; skipping guide diff."
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git cat-file -e "${PREVIOUS_TAG}:guides.json" 2>/dev/null; then
+            echo "Previous tag ${PREVIOUS_TAG} predates guides.json; skipping guide diff."
+            echo "has_diff=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          DIFF_JSON="build/dist/ForeverGuide-diff-${PREVIOUS_TAG}-to-${NEW_TAG}.json"
+          DIFF_HTML="build/dist/ForeverGuide-diff-${PREVIOUS_TAG}-to-${NEW_TAG}.html"
+          echo "diff_json=$DIFF_JSON" >> "$GITHUB_OUTPUT"
+          echo "diff_html=$DIFF_HTML" >> "$GITHUB_OUTPUT"
+          echo "diff_html_name=$(basename "$DIFF_HTML")" >> "$GITHUB_OUTPUT"
+
+          # Prefer the exact shipped guide snapshot from the previous GitHub Release so
+          # QuestieDB data updates are captured too; fall back to recompiling ref:<prev_tag>.
+          BASELINE="ref:${PREVIOUS_TAG}"
+          rm -rf build/prev_asset build/prev_snapshot
+          if gh release download "$PREVIOUS_TAG" \
+            --pattern "ForeverGuide-guides-*.tar.gz" \
+            --dir build/prev_asset 2>/dev/null; then
+            mkdir -p build/prev_snapshot
+            tar -xzf build/prev_asset/ForeverGuide-guides-*.tar.gz -C build/prev_snapshot
+            if [[ -d build/prev_snapshot/guides ]]; then
+              BASELINE="build/prev_snapshot"
+              echo "Using shipped guide snapshot from release ${PREVIOUS_TAG} as diff baseline."
+            fi
+          else
+            echo "No guide snapshot asset found on release ${PREVIOUS_TAG}; building baseline from ${BASELINE}."
+          fi
+
+          EXTRA_ARGS=()
+          if [[ "$FAIL_ON_REGRESSION" == "true" ]]; then
+            EXTRA_ARGS+=(--fail-on-error)
+          fi
+
+          echo "has_diff=true" >> "$GITHUB_OUTPUT"
+          python3 pipeline/diff_guides.py compare "$BASELINE" build/current_snapshot \
+            --db build/forever.sqlite \
+            --jobs 4 \
+            --json "$DIFF_JSON" \
+            --html "$DIFF_HTML" \
+            "${EXTRA_ARGS[@]}" \
+            | tee build/diff_summary.txt
+
+      - name: Package addon and archive guide snapshot
+        id: package
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+        run: |
+          python3 pipeline/package_addon.py --strict-toc
+          ZIP_PATH="build/dist/ForeverGuide-${NEW_VERSION}.zip"
+          SNAP_TAR="build/dist/ForeverGuide-guides-${NEW_VERSION}.tar.gz"
+
+          python3 - "$ZIP_PATH" "$NEW_VERSION" <<'PY'
+          import sys, zipfile
+          zip_path, expected_ver = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(zip_path, "r") as zf:
+              names = set(zf.namelist())
+              assert "ForeverGuide/ForeverGuide.toc" in names, "Missing ForeverGuide/ForeverGuide.toc in zip"
+              toc = zf.read("ForeverGuide/ForeverGuide.toc").decode("utf-8")
+              assert f"## Version: {expected_ver}" in toc, f"TOC inside zip does not contain Version {expected_ver}"
+              guides = [n for n in names if n.startswith("ForeverGuide/Guides/") and n.endswith(".lua")]
+              assert guides, "No compiled Lua guides found inside zip"
+              leaked_tests = [n for n in names if "test_" in n]
+              assert not leaked_tests, f"Dev test files leaked into zip: {leaked_tests}"
+              print(f"Verified {zip_path}: {len(names)} entries, {len(guides)} guides, version {expected_ver}")
+          PY
+
+          tar -czf "$SNAP_TAR" -C build/current_snapshot .
+          echo "zip_path=$ZIP_PATH" >> "$GITHUB_OUTPUT"
+          echo "zip_name=$(basename "$ZIP_PATH")" >> "$GITHUB_OUTPUT"
+          echo "snapshot_tar=$SNAP_TAR" >> "$GITHUB_OUTPUT"
+
+      - name: Render release notes and job summary
+        if: ${{ !cancelled() && steps.guides.outcome == 'success' }}
+        env:
+          NEW_VERSION: ${{ steps.version.outputs.new_version }}
+          PREVIOUS_TAG: ${{ steps.version.outputs.previous_tag }}
+          DIFF_JSON: ${{ steps.diff.outputs.diff_json }}
+          DIFF_HTML_NAME: ${{ steps.diff.outputs.diff_html_name }}
+          ZIP_NAME: ${{ steps.package.outputs.zip_name }}
+        run: |
+          ARGS=(
+            --mode release
+            --version "$NEW_VERSION"
+            --db build/forever.sqlite
+            --out build/release_notes.md
+          )
+          if [[ -n "$PREVIOUS_TAG" ]]; then
+            ARGS+=(--previous-tag "$PREVIOUS_TAG")
+          fi
+          if [[ -n "$DIFF_JSON" && -f "$DIFF_JSON" ]]; then
+            ARGS+=(--diff-json "$DIFF_JSON")
+          fi
+          if [[ -f build/diff_summary.txt ]]; then
+            ARGS+=(--diff-cli build/diff_summary.txt)
+          fi
+          if [[ -f build/check_summary.txt ]]; then
+            ARGS+=(--check-cli build/check_summary.txt)
+          fi
+          if [[ -n "$ZIP_NAME" ]]; then
+            ARGS+=(--zip-name "$ZIP_NAME")
+          fi
+          if [[ -n "$DIFF_HTML_NAME" ]]; then
+            ARGS+=(--html-name "$DIFF_HTML_NAME")
+          fi
+          python3 pipeline/format_release_notes.py render "${ARGS[@]}"
+          cat build/release_notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build and diff artifacts
+        if: ${{ !cancelled() && steps.guides.outcome == 'success' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ steps.version.outputs.tag }}
+          path: |
+            build/dist/*
+            build/release_notes.md
+          retention-days: 30
+          if-no-files-found: warn
+
+      - name: Commit version bump, tag, and push
+        env:
+          NEW_TAG: ${{ steps.version.outputs.tag }}
+          UPDATE_QUESTIEDB: ${{ inputs.update_questiedb }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add addon/ForeverGuide.toc
+          if [[ "$UPDATE_QUESTIEDB" == "true" ]] && ! git diff --ignore-submodules=dirty --quiet -- data/QuestieDB; then
+            git add data/QuestieDB
+          fi
+
+          git commit -m "Release ${NEW_TAG}"
+          git tag -a "${NEW_TAG}" -m "ForeverGuide ${NEW_TAG}"
+          git push origin "HEAD:main" "${NEW_TAG}"
+
+      - name: Create GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NEW_TAG: ${{ steps.version.outputs.tag }}
+          ZIP_PATH: ${{ steps.package.outputs.zip_path }}
+          SNAPSHOT_TAR: ${{ steps.package.outputs.snapshot_tar }}
+          DIFF_HTML: ${{ steps.diff.outputs.diff_html }}
+          IS_DRAFT: ${{ inputs.draft }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          FLAGS=(
+            --title "ForeverGuide ${NEW_TAG}"
+            --notes-file build/release_notes.md
+          )
+          if [[ "$IS_DRAFT" == "true" ]]; then
+            FLAGS+=(--draft)
+          fi
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          ASSETS=("$ZIP_PATH" "$SNAPSHOT_TAR")
+          if [[ -n "$DIFF_HTML" && -f "$DIFF_HTML" ]]; then
+            ASSETS+=("$DIFF_HTML")
+          fi
+
+          gh release create "$NEW_TAG" "${ASSETS[@]}" "${FLAGS[@]}"

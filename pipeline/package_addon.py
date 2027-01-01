@@ -83,6 +83,7 @@ def package_addon(
     out_path: Path | None = None,
     version_override: str | None = None,
     check_lua: bool = True,
+    strict_toc: bool = False,
 ) -> Path:
     toc_path = addon_dir / TOC_NAME
     if not toc_path.exists():
@@ -109,11 +110,13 @@ def package_addon(
             if p.relative_to(addon_dir).as_posix() not in registered
         )
         if unregistered:
-            print(
-                f"Warning: {len(unregistered)} guide(s) in addon/Guides/ not listed in {TOC_NAME}: "
-                + ", ".join(unregistered),
-                file=sys.stderr,
+            msg = (
+                f"{len(unregistered)} guide(s) in addon/Guides/ not listed in {TOC_NAME}: "
+                + ", ".join(unregistered)
             )
+            if strict_toc:
+                raise RuntimeError(msg)
+            print(f"Warning: {msg}", file=sys.stderr)
 
     safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "-", version).strip("-") or "dev"
     zip_path = out_path or (REPO_ROOT / "build" / "dist" / f"{ADDON_NAME}-{safe_ver}.zip")
@@ -147,6 +150,11 @@ def main() -> None:
     parser.add_argument("--out", type=Path, default=None, help="Output zip path (default: build/dist/ForeverGuide-<version>.zip).")
     parser.add_argument("--version", type=str, default=None, help="Override version string used in default filename.")
     parser.add_argument("--skip-lua-check", action="store_true", help="Skip Lua 5.1 syntax verification.")
+    parser.add_argument(
+        "--strict-toc",
+        action="store_true",
+        help="Fail if any compiled guide in addon/Guides/ is missing from ForeverGuide.toc.",
+    )
     args = parser.parse_args()
 
     package_addon(
@@ -154,6 +162,7 @@ def main() -> None:
         out_path=args.out,
         version_override=args.version,
         check_lua=not args.skip_lua_check,
+        strict_toc=args.strict_toc,
     )
 
 
