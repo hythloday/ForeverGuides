@@ -20,10 +20,15 @@ import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+PIPELINE_DIR = REPO_ROOT / "pipeline"
+if str(PIPELINE_DIR) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_DIR))
+
+from lua_env import find_lua51  # noqa: E402
+
 ADDON_DIR = REPO_ROOT / "addon"
 TOC_NAME = "ForeverGuide.toc"
 ADDON_NAME = "ForeverGuide"
-LUA_BIN = REPO_ROOT / "data" / "QuestieDB" / "tools" / "lua-binary" / "linux-x64" / "lua"
 
 
 def parse_toc(toc_path: Path) -> tuple[str, list[Path]]:
@@ -51,7 +56,8 @@ def parse_toc(toc_path: Path) -> tuple[str, list[Path]]:
 
 def verify_lua_files(addon_dir: Path, rel_files: list[Path]) -> None:
     """Verify Lua 5.1 syntax via loadfile() for every packaged .lua file."""
-    if not LUA_BIN.exists():
+    lua_bin = find_lua51()
+    if lua_bin is None:
         return
     lua_files = [addon_dir / rel for rel in rel_files if rel.suffix.lower() == ".lua"]
     if not lua_files:
@@ -63,7 +69,7 @@ def verify_lua_files(addon_dir: Path, rel_files: list[Path]) -> None:
         "end"
     )
     res = subprocess.run(
-        [str(LUA_BIN), "-e", check_expr],
+        [str(lua_bin), "-e", check_expr],
         input="\n".join(str(p) for p in lua_files) + "\n",
         capture_output=True,
         text=True,

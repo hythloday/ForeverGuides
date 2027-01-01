@@ -19,8 +19,13 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PIPELINE_DIR = REPO_ROOT / "pipeline"
+if str(PIPELINE_DIR) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_DIR))
+
+from lua_env import require_lua51  # noqa: E402
+
 QUESTIEDB_DIR = REPO_ROOT / "data" / "QuestieDB"
-LUA_BIN = QUESTIEDB_DIR / "tools" / "lua-binary" / "linux-x64" / "lua"
 EXPORT_LUA = REPO_ROOT / "pipeline" / "ingest" / "export_forever_ndjson.lua"
 
 # Forever race bitmasks from data/QuestieDB/src/corrections/enum/expansions.lua
@@ -287,7 +292,7 @@ def resolve_ui_map(area_id: int | None, area_to_ui: dict[int, int], sub_to_paren
     return None
 
 
-def ensure_combined_exports(refresh: bool) -> None:
+def ensure_combined_exports(refresh: bool, lua_bin: Path) -> None:
     combined_dir = QUESTIEDB_DIR / "src" / "corrections" / "Forever" / "combined"
     expected = [
         combined_dir / "foreverQuestDB.lua",
@@ -298,13 +303,16 @@ def ensure_combined_exports(refresh: bool) -> None:
     if refresh or not all(p.exists() for p in expected):
         print("Exporting merged Forever Lua tables from QuestieDB...", file=sys.stderr)
         subprocess.run(
-            [str(LUA_BIN), "tools/export-forever.lua", "--include-authored"],
+            [str(lua_bin), "tools/export-forever.lua", "--include-authored"],
             cwd=QUESTIEDB_DIR,
             check=True,
         )
 
 
 def get_questiedb_commit() -> str:
+    env_commit = os.environ.get("QUESTIEDB_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
     try:
         res = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
@@ -431,7 +439,8 @@ def infer_quest_ui_maps(cur: sqlite3.Cursor) -> int:
 
 
 def ingest(out_path: Path, refresh: bool) -> None:
-    ensure_combined_exports(refresh)
+    lua_bin = require_lua51()
+    ensure_combined_exports(refresh, lua_bin)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_suffix(out_path.suffix + ".tmp")
     if tmp_path.exists():
@@ -463,7 +472,7 @@ def ingest(out_path: Path, refresh: bool) -> None:
     dungeon_alias_rows: list[tuple] = []
 
     proc = subprocess.Popen(
-        [str(LUA_BIN), str(EXPORT_LUA), str(QUESTIEDB_DIR)],
+        [str(lua_bin), str(EXPORT_LUA), str(QUESTIEDB_DIR)],
         stdout=subprocess.PIPE,
         text=True,
         bufsize=1024 * 1024,

@@ -15,8 +15,13 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+PIPELINE_DIR = REPO_ROOT / "pipeline"
+if str(PIPELINE_DIR) not in sys.path:
+    sys.path.insert(0, str(PIPELINE_DIR))
+
+from lua_env import find_lua51  # noqa: E402
+
 SCHEMA_PATH = REPO_ROOT / "specs" / "guide-schema.json"
-LUA_BIN = REPO_ROOT / "data" / "QuestieDB" / "tools" / "lua-binary" / "linux-x64" / "lua"
 
 LUA_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 LUA_KEYWORDS = {
@@ -243,7 +248,8 @@ def emit_lua(guide: dict[str, Any]) -> str:
 
 def verify_lua_syntax(lua_path: Path) -> None:
     """Verify the emitted Lua file loads cleanly under Lua 5.1."""
-    if not LUA_BIN.exists():
+    lua_bin = find_lua51()
+    if lua_bin is None:
         return
     path_lit = _lua_string(str(lua_path))
     script = (
@@ -253,7 +259,7 @@ def verify_lua_syntax(lua_path: Path) -> None:
         "chunk('TestAddon', ns)\n"
         "assert(type(registered) == 'table' and type(registered.steps) == 'table' and #registered.steps > 0)\n"
     )
-    subprocess.run([str(LUA_BIN), "-e", script], check=True)
+    subprocess.run([str(lua_bin), "-e", script], check=True)
 
 
 def main() -> None:
