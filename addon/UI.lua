@@ -92,6 +92,9 @@ function ns.RefreshUI()
   header:SetText(guide.title)
 
   if #visible == 0 then
+    if ns.TelemetrySyncActiveStep then
+      ns.TelemetrySyncActiveStep(guide, nil, nil)
+    end
     if guide.nextGuide and ns.guides[guide.nextGuide] then
       ns.SetActiveGuide(guide.nextGuide)
       return
@@ -124,6 +127,9 @@ function ns.RefreshUI()
   -- Active step (expanded with NPC subheaders and clickable tasks)
   local active = visible[1]
   local arrowTarget = ns.ResolveArrowTarget(guide, active)
+  if ns.TelemetrySyncActiveStep then
+    ns.TelemetrySyncActiveStep(guide, active, arrowTarget)
+  end
   local focusedTask = arrowTarget and arrowTarget.task
   pushRow("|cffffd100" .. ns.FormatStepTitle(active, guide.id) .. "|r", nil)
   local groups = ns.GroupStepTasks(guide.id, active)
@@ -206,9 +212,23 @@ local function extractCreatureNpcId(guid)
 end
 
 local function recordLootedCorpses()
-  if not ns.RecordMobKill then return false end
+  if not ns.RecordMobKill and not ns.TelemetryOnMobLooted then return false end
   local changed = false
   local foundAny = false
+  local lootedItems = {}
+
+  if GetNumLootItems and GetLootSlotLink then
+    local n = GetNumLootItems() or 0
+    for slot = 1, n do
+      local link = GetLootSlotLink(slot)
+      if type(link) == "string" then
+        local itemId = tonumber(link:match("item:(%d+)"))
+        if itemId then
+          lootedItems[#lootedItems + 1] = itemId
+        end
+      end
+    end
+  end
 
   if GetNumLootItems and GetLootSourceInfo then
     local n = GetNumLootItems() or 0
@@ -221,8 +241,11 @@ local function recordLootedCorpses()
           foundAny = true
           if not seenCorpseGuids[guid] then
             seenCorpseGuids[guid] = true
-            if ns.RecordMobKill(npcId) then
+            if ns.RecordMobKill and ns.RecordMobKill(npcId) then
               changed = true
+            end
+            if ns.TelemetryOnMobLooted then
+              ns.TelemetryOnMobLooted(npcId, lootedItems)
             end
           end
         end
@@ -235,8 +258,11 @@ local function recordLootedCorpses()
     local npcId = extractCreatureNpcId(guid)
     if npcId and not seenCorpseGuids[guid] then
       seenCorpseGuids[guid] = true
-      if ns.RecordMobKill(npcId) then
+      if ns.RecordMobKill and ns.RecordMobKill(npcId) then
         changed = true
+      end
+      if ns.TelemetryOnMobLooted then
+        ns.TelemetryOnMobLooted(npcId, lootedItems)
       end
     end
   end

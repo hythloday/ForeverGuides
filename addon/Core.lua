@@ -149,11 +149,17 @@ function ns.ToggleManualTask(guideId, stepId, taskIdx)
   local db = ns.InitDB()
   local key = ns.TaskKey(guideId, stepId, taskIdx)
   db.manualDone[key] = not db.manualDone[key]
+  if ns.TelemetryOnManualAction then
+    ns.TelemetryOnManualAction("toggle", guideId, stepId, taskIdx)
+  end
   if ns.RefreshUI then ns.RefreshUI() end
 end
 
 function ns.SkipStep(guideId, step)
   local db = ns.InitDB()
+  if ns.TelemetryOnManualAction then
+    ns.TelemetryOnManualAction("skip", guideId, step.id)
+  end
   for i = 1, #step.tasks do
     db.manualDone[ns.TaskKey(guideId, step.id, i)] = true
   end
@@ -217,12 +223,32 @@ if SlashCmdList then
       elseif ns.BuildDebugReport then
         print(ns.BuildDebugReport())
       end
+    elseif cmd == "telemetry" or cmd == "tel" then
+      local arg = rest:lower()
+      if arg == "on" then
+        if ns.SetTelemetryEnabled then ns.SetTelemetryEnabled(true) end
+        print("|cff66ccffForeverGuide|r telemetry: |cff44ff66ON|r")
+      elseif arg == "off" then
+        if ns.SetTelemetryEnabled then ns.SetTelemetryEnabled(false) end
+        print("|cff66ccffForeverGuide|r telemetry: |cffff5555OFF|r")
+      elseif arg == "clear" then
+        if ns.ClearTelemetryDB then ns.ClearTelemetryDB() end
+        print("|cff66ccffForeverGuide|r telemetry cleared.")
+      elseif ns.GetTelemetryStats then
+        local st = ns.GetTelemetryStats()
+        print(string.format(
+          "|cff66ccffForeverGuide|r telemetry: %s | %d sessions, %d steps, %d quests, %d combats, %d deaths, %d transits, %d track pts (%d maps)",
+          st.enabled and "|cff44ff66ON|r" or "|cffff5555OFF|r",
+          st.sessions, st.steps, st.quests, st.combats, st.deaths, st.transits, st.trackPoints, st.maps
+        ))
+        print("  SavedVariables: WTF/Account/<ACCOUNT>/SavedVariables/ForeverGuide.lua (ForeverGuideTelemetryDB)")
+      end
     elseif cmd == "show" or cmd == "" then
       if ns.mainFrame then
         if ns.mainFrame:IsShown() then ns.mainFrame:Hide() else ns.mainFrame:Show() end
       end
     else
-      print("|cff66ccffForeverGuide|r commands: /fg [show|list|load <id>|skip|reset|autoaccept|autoturnin|debug]")
+      print("|cff66ccffForeverGuide|r commands: /fg [show|list|load <id>|skip|reset|autoaccept|autoturnin|debug|telemetry]")
     end
   end
 end

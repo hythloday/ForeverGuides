@@ -3,10 +3,12 @@
 ## Notes: Lightweight compiled levelling guide & directional arrow for WoW: Forever
 ## Author: ForeverGuide
 ## Version: 0.1.0
+## SavedVariables: ForeverGuideTelemetryDB
 ## SavedVariablesPerCharacter: ForeverGuideCharDB
 
 Core.lua
 Engine.lua
+Telemetry.lua
 AutoAccept.lua
 Arrow.lua
 UI.lua

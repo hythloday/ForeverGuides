@@ -55,6 +55,24 @@ For local development, you can symlink `addon/` directly instead:
 ln -s "$(pwd)/addon" "/path/to/WoW/Interface/AddOns/ForeverGuide"
 ```
 
+## 4. Collect & analyze in-game telemetry (optional)
+
+Telemetry recording is enabled by default in the addon and writes to the account-wide `ForeverGuideTelemetryDB` SavedVariable to empirically calibrate compiler heuristics (travel speed, tortuosity, hub/camp work times, XP ratios, combat difficulty, death-skip overhead, graveyards, timed quests, and adaptive movement tracks).
+
+In-game slash commands:
+- `/fg telemetry` (or `/fg tel`) — print recorded session/step/track counts and the SavedVariables path
+- `/fg telemetry on` / `/fg telemetry off` — enable or disable recording
+- `/fg telemetry clear` — clear all recorded telemetry data
+
+To analyze recorded runs:
+1. Play normally with ForeverGuide active, then `/reload` or log out so WoW flushes SavedVariables to disk.
+2. Copy `WTF/Account/<ACCOUNT>/SavedVariables/ForeverGuide.lua` from your WoW directory (or pass its path directly).
+3. Run the calibration analyzer (accepts one or more SavedVariables files):
+
+```bash
+python3 pipeline/analyze_telemetry.py /path/to/ForeverGuide.lua --export-json build/telemetry_summary.json
+```
+
 ## macOS / non-x64 Troubleshooting
 
 - **Why Docker (or PUC-Rio Lua 5.1.5) is needed:**
