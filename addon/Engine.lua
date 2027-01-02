@@ -341,7 +341,7 @@ function ns.EvalTask(guideId, step, taskIdx, task)
     if task.objIndex and objs and objs[task.objIndex] then
       local o = objs[task.objIndex]
       if o.finished then return true, nil, false end
-      if o.numRequired and o.numRequired > 0 then
+      if o.numRequired and o.numRequired > 0 and (o.numFulfilled or 0) < o.numRequired then
         return false, string.format("%d/%d", o.numFulfilled or 0, o.numRequired), false
       end
       return false, nil, false
@@ -355,7 +355,7 @@ function ns.EvalTask(guideId, step, taskIdx, task)
       for i = 1, #objs do
         local o = objs[i]
         if not o.finished then allDone = false end
-        if o.numRequired and o.numRequired > 0 then
+        if o.numRequired and o.numRequired > 0 and (o.finished or (o.numFulfilled or 0) < o.numRequired) then
           parts[#parts + 1] = string.format("%d/%d", o.numFulfilled or 0, o.numRequired)
         end
       end
@@ -517,20 +517,6 @@ local function isNpcQuestTask(task)
     and (task.type == "accept" or task.type == "turnin")
     and task.npcName
     and task.npcName ~= ""
-end
-
-local function isHubPointTask(task)
-  if not task then return false end
-  if task.type == "turnin" or task.type == "train" then
-    return true
-  end
-  if task.type == "accept" and not task.itemId then
-    return true
-  end
-  if task.type == "item" and task.vendorNpcId then
-    return true
-  end
-  return false
 end
 
 local function extractBracketName(str)
@@ -866,6 +852,37 @@ function ns.FormatStepTitle(step, guideId)
   return title
 end
 
+local function isDivergentSingleObjective(task, obj)
+  if not task or not obj or obj.finished == true or not obj.text or obj.text == "" then
+    return false
+  end
+  -- Unfinished objective reporting N/N (e.g. Classic+ skill-threshold quests reporting 1/1):
+  -- numeric status is suppressed, so surface the live objective text instead.
+  if obj.numRequired and obj.numRequired > 0 and (obj.numFulfilled or 0) >= obj.numRequired then
+    return true
+  end
+  -- Point-NPC "Talk to <NPC>" task whose live objective text does not mention the NPC at all
+  -- (e.g. "Raise your herbalism skill to 20").
+  local lbl = task.label or ""
+  if lbl:sub(1, 8) == "Talk to " then
+    local objLow = obj.text:lower()
+    local target = lbl:sub(9):lower()
+    local hasToken = false
+    for tok in target:gmatch("%a+") do
+      if #tok >= 4 then
+        hasToken = true
+        if objLow:find(tok, 1, true) then
+          return false
+        end
+      end
+    end
+    if hasToken then
+      return true
+    end
+  end
+  return false
+end
+
 -- Returns: sublines (table|nil), replacesStatus (bool)
 -- For incomplete `complete` tasks, returns per-objective lines from C_QuestLog.GetQuestObjectives
 -- (falling back to compiled task.objectives when not yet on the quest or before cache loads).
@@ -879,7 +896,7 @@ function ns.GetTaskSublines(task, done, blocked)
 
   if not blocked and task.questId and C_QuestLog and C_QuestLog.GetQuestObjectives then
     local objs = C_QuestLog.GetQuestObjectives(task.questId)
-    if objs and #objs > 0 and (#objs >= 2 or isGenericLabel) then
+    if objs and #objs > 0 and (#objs >= 2 or isGenericLabel or isDivergentSingleObjective(task, objs[1])) then
       local lines = {}
       for i = 1, #objs do
         local o = objs[i]
@@ -1050,16 +1067,42 @@ local function resolveCompleteTaskWaypoint(task, pm, px, py, trace)
   return bestWp, label
 end
 
+local function isHubPointTask(task)
+  if not task then return false end
+  if task.type == "turnin" or task.type == "train" then
+    return true
+  end
+  if task.type == "accept" and not task.itemId then
+    return true
+  end
+  if task.type == "item" and task.vendorNpcId then
+    return true
+  end
+  if task.type == "complete"
+    and not (task.objectiveWaypoints and #task.objectiveWaypoints > 1)
+    and isPointNpcCompleteTarget(task, task.waypoint, ns.FormatArrowTaskLabel(task)) then
+    return true
+  end
+  return false
+end
+
 -- Filter out tasks that depend on another incomplete task in the same step:
---   1. A `turnin` for quest Q waits on any incomplete `item` task with questId == Q.
---   2. A task for parent quest P waits on any incomplete helper task with parentQuestId == P.
+--   1. A `complete` or `turnin` for quest Q waits on any incomplete `accept` task with questId == Q.
+--   2. A `turnin` for quest Q waits on any incomplete `complete` or `item` task with questId == Q.
+--   3. A task for parent quest P waits on any incomplete helper task with parentQuestId == P.
 local function filterReadyTasks(pool)
   if not pool or #pool <= 1 then return pool end
+  local blockingAcceptQuests = {}
+  local blockingCompleteQuests = {}
   local blockingItemQuests = {}
   local blockingParentQuests = {}
   for i = 1, #pool do
     local t = pool[i]
-    if t.type == "item" and t.questId then
+    if t.type == "accept" and t.questId then
+      blockingAcceptQuests[t.questId] = true
+    elseif t.type == "complete" and t.questId then
+      blockingCompleteQuests[t.questId] = true
+    elseif t.type == "item" and t.questId then
       blockingItemQuests[t.questId] = true
     end
     if t.parentQuestId then
@@ -1070,7 +1113,9 @@ local function filterReadyTasks(pool)
   for i = 1, #pool do
     local t = pool[i]
     local blocked = false
-    if t.type == "turnin" and t.questId and blockingItemQuests[t.questId] then
+    if (t.type == "complete" or t.type == "turnin") and t.questId and blockingAcceptQuests[t.questId] then
+      blocked = true
+    elseif t.type == "turnin" and t.questId and (blockingCompleteQuests[t.questId] or blockingItemQuests[t.questId]) then
       blocked = true
     elseif not t.parentQuestId and t.questId and blockingParentQuests[t.questId] then
       blocked = true
@@ -1212,7 +1257,10 @@ function ns.ResolveArrowTarget(guide, step, trace)
         hasMultiObjOrSpecific = true
         break
       end
-      if t.waypoint and isSpecificLootTarget(t, t.waypoint, ns.FormatArrowTaskLabel(t)) then
+      if t.waypoint and (
+        isSpecificLootTarget(t, t.waypoint, ns.FormatArrowTaskLabel(t))
+        or isPointNpcCompleteTarget(t, t.waypoint, ns.FormatArrowTaskLabel(t))
+      ) then
         hasMultiObjOrSpecific = true
         break
       end

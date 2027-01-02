@@ -2867,6 +2867,134 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
         self.assertLess(improved_tour.index(lu[(3, "turnin")]), improved_tour.index(lu[(4, "accept")]))
         self.assertLess(improved_tour.index(lu[(4, "accept")]), improved_tour.index(lu[(4, "camp")]))
 
+    def test_cross_map_profession_quest_attaches_to_matching_map_parts(self) -> None:
+        """Cross-map profession quests must attach each stage only to a matching-map part with accurate mapId."""
+        dun_morogh = 1426
+        ironforge = 1455
+        db = FixtureDB(self.db_path.parent / "cross_map_prof.sqlite")
+
+        # Dun Morogh NPCs: starter hub, prereq camp, and a camp numerically near Ironforge Reyna (0.559, 0.5913)
+        db.add_npc(265813, "Eric Brighthammer", [(dun_morogh, 0.4670, 0.5394)], friendly="A")
+        db.add_npc(9001, "Frost Troll", [(dun_morogh, 0.5316, 0.5878)], friendly="H")
+        # Ironforge NPCs: delivery target + Herbalism Trainer Reyna Stonebranch
+        db.add_npc(1573, "Gryth Thurden", [(ironforge, 0.5550, 0.4774)], friendly="A")
+        db.add_npc(5137, "Reyna Stonebranch", [(ironforge, 0.5590, 0.5913)], friendly="A", npc_flags=16)
+
+        # Main Dun Morogh quest 96608 (prereq for Camping 101)
+        db.add_quest(
+            96608,
+            "The Great Outdoors",
+            zone_or_sort=1,
+            ui_map_id=dun_morogh,
+            required_level=1,
+            quest_level=6,
+            xp=450,
+            starters=[("npc", 265813)],
+            finishers=[("npc", 265813)],
+            objectives=[("creature", 9001, "Kill Frost Troll")],
+        )
+        # Main cross-map delivery quest taking the route from Dun Morogh -> Ironforge
+        db.add_quest(
+            6388,
+            "Ride to Ironforge",
+            zone_or_sort=1,
+            ui_map_id=dun_morogh,
+            required_level=1,
+            quest_level=8,
+            xp=450,
+            starters=[("npc", 265813)],
+            finishers=[("npc", 1573)],
+            prereq_single=[96608],
+        )
+        # Cross-map profession quest: starts in Dun Morogh (after 96608), talks & turns in at Ironforge
+        db.add_quest(
+            96055,
+            "Camping 101: Herbalism",
+            zone_or_sort=-666,
+            ui_map_id=dun_morogh,
+            required_level=4,
+            quest_level=6,
+            xp=270,
+            starters=[("npc", 265813)],
+            finishers=[("npc", 5137)],
+            objectives=[("creature", 5137, "")],
+            prereq_single=[96608],
+            required_skill_id=182,
+            required_skill_value=1,
+        )
+        # Reverse cross-map profession quest (Ironforge -> Dun Morogh): unplaceable because Dun Morogh isn't revisited
+        db.add_quest(
+            96099,
+            "Unrevisited Return",
+            zone_or_sort=-666,
+            ui_map_id=ironforge,
+            required_level=4,
+            quest_level=6,
+            xp=270,
+            starters=[("npc", 5137)],
+            finishers=[("npc", 265813)],
+            required_skill_id=182,
+            required_skill_value=1,
+        )
+        db.close()
+
+        guides = compiler.compile_multi_zone_guides(
+            db_path=db.path,
+            map_ids=[dun_morogh, ironforge],
+            faction="Alliance",
+            race="Gnome",
+            min_level=1,
+            max_level=15,
+            guide_id_prefix="cross_map_prof_test",
+            accumulate_dungeons=False,
+            include_cross_zone_pickups=False,
+            include_foreign_zone_objectives=False,
+            start_map_id=dun_morogh,
+            ils_iterations=2,
+        )
+        self.assertEqual(len(guides), 2)
+        g_dm, g_if = guides[0], guides[1]
+
+        # Every task in Dun Morogh must have mapId == 1426, and every task in Ironforge must have mapId == 1455
+        for g, expected_mid in ((g_dm, dun_morogh), (g_if, ironforge)):
+            for st in g["steps"]:
+                if st.get("waypoint"):
+                    self.assertEqual(st["waypoint"]["mapId"], expected_mid)
+                for t in st["tasks"]:
+                    if t.get("waypoint"):
+                        self.assertEqual(
+                            t["waypoint"]["mapId"],
+                            expected_mid,
+                            f"Mismatched waypoint mapId on {g['id']} {st['id']} {t.get('label')}",
+                        )
+
+        dm_96055 = [(idx, t) for idx, st in enumerate(g_dm["steps"]) for t in st["tasks"] if t.get("questId") == 96055]
+        if_96055 = [(idx, t) for idx, st in enumerate(g_if["steps"]) for t in st["tasks"] if t.get("questId") == 96055]
+
+        # Dun Morogh only accepts 96055 (at/after 96608 turnin), with maxLevel & questsCompleted=[96608]
+        self.assertEqual([t["type"] for _, t in dm_96055], ["accept"])
+        acc_idx, acc_task = dm_96055[0]
+        turnin_96608_idx = next(
+            idx for idx, st in enumerate(g_dm["steps"]) for t in st["tasks"]
+            if t.get("type") == "turnin" and t.get("questId") == 96608
+        )
+        self.assertGreaterEqual(acc_idx, turnin_96608_idx)
+        self.assertEqual((acc_task.get("onlyIf") or {}).get("questsCompleted"), [96608])
+        self.assertEqual((acc_task.get("onlyIf") or {}).get("maxLevel"), 12)
+        self.assertEqual(acc_task["waypoint"]["mapId"], dun_morogh)
+
+        # Ironforge holds complete + turnin with mapId=1455 and questsActive=[96055]
+        self.assertEqual([t["type"] for _, t in if_96055], ["complete", "turnin"])
+        for _, t in if_96055:
+            self.assertEqual(t["waypoint"]["mapId"], ironforge)
+            self.assertAlmostEqual(t["waypoint"]["x"], 0.5590, places=4)
+            self.assertAlmostEqual(t["waypoint"]["y"], 0.5913, places=4)
+            self.assertEqual((t.get("onlyIf") or {}).get("questsActive"), [96055])
+
+        # Reverse unplaceable quest 96099 must not be stamped onto the wrong map
+        q96099_tasks = [t for g in guides for st in g["steps"] for t in st["tasks"] if t.get("questId") == 96099]
+        self.assertEqual(q96099_tasks, [])
+
 
 if __name__ == "__main__":
     unittest.main()

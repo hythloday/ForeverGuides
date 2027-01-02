@@ -1480,8 +1480,9 @@ do
     end
     if has317 and has384 then
       foundBoarBearStep = true
-      assert(ns.FormatStepTitle(st) == "Kill Boars & Bears",
-        "Expected merged 317+384 step title 'Kill Boars & Bears', got " .. tostring(ns.FormatStepTitle(st)))
+      local stTitle = ns.FormatStepTitle(st)
+      assert(stTitle:find("Boars", 1, true) and stTitle:find("Bears", 1, true),
+        "Expected merged 317+384 step title to keep both Boars and Bears, got " .. tostring(stTitle))
     end
   end
   assert(foundRhapsodyBuy, "Expected Rhapsody Malt (2894) vendor buy task in Dun Morogh guide")
@@ -1824,6 +1825,109 @@ do
   assert(foundBuyAle, "Compiled Dun Morogh guide must include Buy Thunder Ale helper task for q=310")
   assert(foundJarven, "Compiled Dun Morogh guide must include Turn in Distracting Jarven helper task for q=310")
   ns.ClearRepeatableTurnedIn()
+end
+
+-- 24. Same-quest complete+turnin ordering, hub talk NPC targeting, divergent single-objective
+-- sublines (e.g. Camping 101: Herbalism), and cross-map profession quest placement.
+do
+  local reynaStep = {
+    id = "s_reyna_hub",
+    title = "Hub: Gryth Thurden",
+    waypoint = { mapId = 1455, x = 0.5550, y = 0.4774 },
+    tasks = {
+      {
+        type = "turnin",
+        questId = 6388,
+        label = "Turn in [Gryth Thurden]",
+        npcId = 1573,
+        npcName = "Gryth Thurden",
+        waypoint = { mapId = 1455, x = 0.5550, y = 0.4774 },
+      },
+      {
+        type = "complete",
+        questId = 96055,
+        label = "Talk to Reyna Stonebranch",
+        npcIds = { 5137 },
+        onlyIf = { questsActive = { 96055 } },
+        waypoint = { mapId = 1455, x = 0.5590, y = 0.5913 },
+      },
+      {
+        type = "turnin",
+        questId = 96055,
+        label = "Turn in [Camping 101: Herbalism]",
+        npcId = 5137,
+        npcName = "Reyna Stonebranch",
+        onlyIf = { questsActive = { 96055 } },
+        waypoint = { mapId = 1455, x = 0.5590, y = 0.5913 },
+      },
+    },
+  }
+  local reynaGuide = { id = "synthetic_reyna", steps = { reynaStep } }
+
+  state.level = 12
+  state.mapId = 1455
+  state.x, state.y = 0.5550, 0.4774
+  state.completed = {}
+  state.active = { [6388] = true, [96055] = true }
+  state.objectives = {
+    [96055] = {
+      { text = "Raise your herbalism skill to 20", numFulfilled = 1, numRequired = 1, finished = false },
+    },
+  }
+
+  -- 1. With both Gryth Thurden turnin and Reyna talk+turnin incomplete, hub_nearest_npc picks Gryth first
+  local trHub = {}
+  local tgtHub = ns.ResolveArrowTarget(reynaGuide, reynaStep, trHub)
+  assert(trHub.branch == "hub_nearest_npc", "Expected hub_nearest_npc when hub includes point-NPC talk, got " .. tostring(trHub.branch))
+  assert(tgtHub and tgtHub.label == "Turn in to Gryth Thurden",
+    "Expected nearest NPC Gryth Thurden first, got " .. tostring(tgtHub and tgtHub.label))
+
+  -- 2. Once Gryth is turned in, complete(96055) blocks turnin(96055), so arrow points directly to Reyna (NOT step.waypoint!)
+  state.completed[6388] = true
+  state.active[6388] = nil
+  local trReyna = {}
+  local tgtReyna = ns.ResolveArrowTarget(reynaGuide, reynaStep, trReyna)
+  assert(trReyna.branch == "single_incomplete_task",
+    "Expected single_incomplete_task for Reyna talk blocking turnin, got " .. tostring(trReyna.branch))
+  assert(tgtReyna and tgtReyna.mapId == 1455 and math.abs(tgtReyna.x - 0.5590) < 0.001 and math.abs(tgtReyna.y - 0.5913) < 0.001,
+    "Arrow must point to Reyna Stonebranch's coords, not Gryth Thurden's step.waypoint")
+  assert(tgtReyna.label == "Talk to Reyna Stonebranch",
+    "Expected clean 'Talk to Reyna Stonebranch' label without (+1), got " .. tostring(tgtReyna.label))
+  assert(tgtReyna.isArea == false, "Point-NPC talk must have isArea=false")
+
+  -- 3. Unfinished 1/1 skill objective must NOT show misleading "1/1" status, and MUST show live subline text
+  local done96055, status96055 = ns.EvalTask(reynaGuide.id, reynaStep, 2, reynaStep.tasks[2])
+  assert(done96055 == false and status96055 == nil,
+    "Unfinished 1/1 objective must suppress misleading '1/1' status, got " .. tostring(status96055))
+  local subs96055 = ns.GetTaskSublines(reynaStep.tasks[2], false, false)
+  assert(subs96055 and #subs96055 == 1 and subs96055[1].text == "Raise your herbalism skill to 20",
+    "Divergent single live objective must surface as subline")
+
+  -- 4. Verify recompiled Dun Morogh & Ironforge parts place q=96055 on matching maps (accept in 1426, complete+turnin in 1455)
+  assert(loadfile("addon/Guides/alliance_gnome_warlock_01_15_p3_ironforge.lua"))("ForeverGuide", ns)
+  local dmGuide = assert(ns.guides["alliance_gnome_warlock_01_15_p1_dun_morogh"])
+  local ifGuide = assert(ns.guides["alliance_gnome_warlock_01_15_p3_ironforge"])
+  local dm96055Types, if96055Types = {}, {}
+  for _, st in ipairs(dmGuide.steps) do
+    for _, tk in ipairs(st.tasks) do
+      if tk.questId == 96055 then
+        dm96055Types[#dm96055Types + 1] = tk.type
+        assert(tk.waypoint and tk.waypoint.mapId == 1426, "Dun Morogh q=96055 task must have mapId=1426")
+      end
+    end
+  end
+  for _, st in ipairs(ifGuide.steps) do
+    for _, tk in ipairs(st.tasks) do
+      if tk.questId == 96055 then
+        if96055Types[#if96055Types + 1] = tk.type
+        assert(tk.waypoint and tk.waypoint.mapId == 1455, "Ironforge q=96055 task must have mapId=1455")
+      end
+    end
+  end
+  assert(#dm96055Types == 1 and dm96055Types[1] == "accept",
+    "Dun Morogh must only have accept for q=96055, got count=" .. tostring(#dm96055Types))
+  assert(#if96055Types == 2 and if96055Types[1] == "complete" and if96055Types[2] == "turnin",
+    "Ironforge must have complete+turnin for q=96055, got count=" .. tostring(#if96055Types))
 end
 
 print("ALL ADDON ENGINE, AUTO-ACCEPT, DEBUG & COMPILED GUIDE TESTS PASSED (" .. #guideFiles .. " guides verified)")

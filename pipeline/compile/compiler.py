@@ -2558,8 +2558,13 @@ def _best_attach_step_idx(
         wp = st.get("waypoint")
         if not wp or wp.get("mapId") != map_id:
             continue
-        # Avoid attaching to synthetic death-skip steps
-        if (st.get("title") or "").startswith("Death Skip"):
+        # Avoid attaching to synthetic death-skip or zone-transit steps
+        st_title = st.get("title") or ""
+        if (
+            st_title.startswith("Death Skip")
+            or st_title.startswith("Death-Skip")
+            or st_title.startswith("Travel to ")
+        ):
             continue
         valid_indices.append(i)
 
@@ -2584,30 +2589,32 @@ def _best_attach_step_idx(
     )
 
 
-def attach_profession_quests(
-    guide: dict[str, Any],
+def attach_profession_quests_across_parts(
+    parts: list[tuple[int, dict[str, Any]]],
     prof_quests: dict[int, QuestInfo],
-    map_id: int,
     faction: str,
     skip_grey: bool = True,
     allow_ah: bool = False,
 ) -> int:
-    """Attach profession-gated quests onto nearby existing steps with `onlyIf.skills`.
+    """Attach profession/class-gated quests onto nearby existing steps across one or more guide parts.
 
+    Each stage (accept, vendor, complete, turnin) is placed ONLY onto a part whose map_id matches
+    that stage's actual spawn map_id, in valid causal `(part_idx, step_idx)` order. Quests whose
+    stages cannot all resolve to matching-map parts are skipped rather than stamped onto the wrong map.
     Does not alter the optimal step sequence or waypoints computed for main quests.
-    Returns the number of profession quests attached.
     """
-    if not prof_quests or not guide.get("steps"):
+    if not prof_quests or not parts:
+        return 0
+    if not any(g.get("steps") for _, g in parts):
         return 0
 
-    steps = guide["steps"]
-
-    # Map already-routed main quests to their turnin step index
-    turnin_step_idx: dict[int, int] = {}
-    for idx, st in enumerate(steps):
-        for t in st.get("tasks", []):
-            if t.get("type") == "turnin" and t.get("questId"):
-                turnin_step_idx[int(t["questId"])] = idx
+    # Map already-routed quests to their turnin (part_idx, step_idx)
+    turnin_loc: dict[int, tuple[int, int]] = {}
+    for p_idx, (_, g) in enumerate(parts):
+        for s_idx, st in enumerate(g.get("steps", [])):
+            for t in st.get("tasks", []):
+                if t.get("type") == "turnin" and t.get("questId"):
+                    turnin_loc[int(t["questId"])] = (p_idx, s_idx)
 
     # Topological order of profession quests (prereqs first, then quest level, id)
     ordered: list[QuestInfo] = []
@@ -2629,11 +2636,138 @@ def attach_profession_quests(
             break
     ordered.extend(remaining)
 
-    # Optional AH shopping list tasks for profession quests when --allow-ah is enabled
-    if allow_ah:
-        prof_ah_tasks: list[dict[str, Any]] = []
-        seen_ah: set[tuple[int, int]] = set()
-        for q in ordered:
+    def find_attach_loc(
+        target_map: int,
+        pos: tuple[float, float] | None,
+        min_loc: tuple[int, int],
+        prefer_npc_id: int | None = None,
+    ) -> tuple[int, int] | None:
+        for p_idx in range(min_loc[0], len(parts)):
+            p_mid, p_guide = parts[p_idx]
+            p_steps = p_guide.get("steps") or []
+            if p_mid != target_map or not p_steps:
+                continue
+            start_step = min_loc[1] if p_idx == min_loc[0] else 0
+            st_idx = _best_attach_step_idx(
+                p_steps,
+                pos,
+                target_map,
+                start_step,
+                prefer_npc_id=prefer_npc_id,
+            )
+            return (p_idx, st_idx)
+        return None
+
+    attached_count = 0
+    opt_chain_qids = conditional_chain_qids(prof_quests)
+    ah_by_part: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    seen_ah: set[tuple[int, int]] = set()
+
+    for q in ordered:
+        # Earliest (part_idx, step_idx) respecting prerequisite turn-ins
+        min_loc = (0, 0)
+        for p in q.prereq_group:
+            if p in turnin_loc and turnin_loc[p] > min_loc:
+                min_loc = turnin_loc[p]
+        if q.prereq_single:
+            single_locs = [turnin_loc[p] for p in q.prereq_single if p in turnin_loc]
+            if single_locs:
+                earliest_single = min(single_locs)
+                if earliest_single > min_loc:
+                    min_loc = earliest_single
+
+        # Plan all stages before mutating any guide so unplaceable cross-map quests are skipped cleanly
+        s_map = q.starter_map_id if q.starter_map_id is not None else parts[0][0]
+        f_map = q.finisher_map_id if q.finisher_map_id is not None else s_map
+
+        acc_loc = find_attach_loc(
+            s_map,
+            q.starter_pos,
+            min_loc,
+            prefer_npc_id=q.starter_id if q.starter_type == "npc" else None,
+        )
+        if acc_loc is None:
+            continue
+        cur_loc = acc_loc
+
+        vendor_plan: list[tuple[dict[str, Any], int, tuple[int, int]]] = []
+        stage_failed = False
+        for vi in q.vendor_items:
+            v_map = vi.get("mapId") if vi.get("mapId") is not None else s_map
+            v_loc = find_attach_loc(
+                v_map,
+                vi["pos"],
+                cur_loc,
+                prefer_npc_id=vi["vendorNpcId"],
+            )
+            if v_loc is None:
+                stage_failed = True
+                break
+            vendor_plan.append((vi, v_map, v_loc))
+            if v_loc > cur_loc:
+                cur_loc = v_loc
+        if stage_failed:
+            continue
+
+        # Plan complete stage(s) — split across maps if objectives reside on different maps
+        comp_plan: list[tuple[list[ObjectiveInfo] | None, int, tuple[int, int]]] = []
+        if not q.is_auto_complete and q.objectives:
+            obj_maps = [o.map_id if o.map_id is not None else s_map for o in q.objectives]
+            unique_obj_maps = set(obj_maps)
+            if len(unique_obj_maps) == 1 and q.camp_centroid:
+                o_map = next(iter(unique_obj_maps))
+                pref_npc = next(iter(q.target_npcs)) if len(q.target_npcs) == 1 else None
+                c_loc = find_attach_loc(o_map, q.camp_centroid, cur_loc, prefer_npc_id=pref_npc)
+                if c_loc is None:
+                    continue
+                comp_plan.append((None, o_map, c_loc))
+                if c_loc > cur_loc:
+                    cur_loc = c_loc
+            else:
+                # Group consecutive objectives sharing the same map_id
+                grouped: list[tuple[int, list[ObjectiveInfo]]] = []
+                for o, om in zip(q.objectives, obj_maps):
+                    if grouped and grouped[-1][0] == om:
+                        grouped[-1][1].append(o)
+                    else:
+                        grouped.append((om, [o]))
+                for om, grp_objs in grouped:
+                    pts = [o.centroid for o in grp_objs if o.centroid]
+                    c_pos = (
+                        (round(sum(p[0] for p in pts) / len(pts), 4), round(sum(p[1] for p in pts) / len(pts), 4))
+                        if pts
+                        else None
+                    )
+                    grp_npcs: set[int] = set()
+                    for o in grp_objs:
+                        grp_npcs.update(o.target_npcs)
+                    pref_npc = next(iter(grp_npcs)) if len(grp_npcs) == 1 else None
+                    c_loc = find_attach_loc(om, c_pos, cur_loc, prefer_npc_id=pref_npc)
+                    if c_loc is None:
+                        stage_failed = True
+                        break
+                    comp_plan.append((grp_objs, om, c_loc))
+                    if c_loc > cur_loc:
+                        cur_loc = c_loc
+                if stage_failed:
+                    continue
+
+        turn_loc = find_attach_loc(
+            f_map,
+            q.finisher_pos,
+            cur_loc,
+            prefer_npc_id=q.finisher_id if q.finisher_type == "npc" else None,
+        )
+        if turn_loc is None:
+            continue
+
+        # All stages resolved on matching maps — now emit tasks
+        oi_accept = make_only_if(q, faction, include_prereqs=True, skip_grey=skip_grey)
+        oi_base = make_only_if(q, faction, skip_grey=skip_grey)
+        if q.id in opt_chain_qids:
+            oi_base = add_quests_active(oi_base, q.id)
+
+        if allow_ah:
             for ai in q.ah_items:
                 key = (q.id, ai["itemId"])
                 if key in seen_ah:
@@ -2646,51 +2780,12 @@ def attach_profession_quests(
                     "label": f"Buy {ai['count']}x [{ai['itemName']}] from AH/craft (for [{q.name}])",
                     "optional": True,
                 }
-                oi = make_only_if(q, faction, skip_grey=skip_grey)
-                if oi:
-                    t_ah["onlyIf"] = oi
-                prof_ah_tasks.append(t_ah)
-        if prof_ah_tasks:
-            if steps and steps[0].get("title") == "AH / Crafting Shopping List":
-                steps[0]["tasks"].extend(prof_ah_tasks)
-            else:
-                steps.insert(0, {
-                    "id": "s000",
-                    "title": "AH / Crafting Shopping List",
-                    "note": "Optional: grab these crafted/AH items before heading into the zone.",
-                    "tasks": prof_ah_tasks,
-                })
-                # Renumber step IDs cleanly and shift turnin_step_idx
-                for i, st in enumerate(steps, start=1):
-                    st["id"] = f"s{i:03d}"
-                turnin_step_idx = {qid: idx + 1 for qid, idx in turnin_step_idx.items()}
-
-    attached_count = 0
-    opt_chain_qids = conditional_chain_qids(prof_quests)
-    for q in ordered:
-        # Earliest step index respecting prerequisite turn-ins
-        min_idx = 0
-        for p in q.prereq_group:
-            if p in turnin_step_idx:
-                min_idx = max(min_idx, turnin_step_idx[p])
-        if q.prereq_single:
-            single_idxs = [turnin_step_idx[p] for p in q.prereq_single if p in turnin_step_idx]
-            if single_idxs:
-                min_idx = max(min_idx, min(single_idxs))
-
-        oi_accept = make_only_if(q, faction, include_prereqs=True, skip_grey=skip_grey)
-        oi = make_only_if(q, faction, skip_grey=skip_grey)
-        if q.id in opt_chain_qids:
-            oi = add_quests_active(oi, q.id)
+                oi_ah = make_only_if(q, faction, skip_grey=skip_grey)
+                if oi_ah:
+                    t_ah["onlyIf"] = oi_ah
+                ah_by_part[acc_loc[0]].append(t_ah)
 
         # 1. Accept task
-        accept_idx = _best_attach_step_idx(
-            steps,
-            q.starter_pos,
-            map_id,
-            min_idx,
-            prefer_npc_id=q.starter_id if q.starter_type == "npc" else None,
-        )
         t_acc: dict[str, Any] = {
             "type": "accept",
             "questId": q.id,
@@ -2721,25 +2816,17 @@ def attach_profession_quests(
                 t_acc["chainXp"] = max(q.chain_total_xp, q.xp, 0)
                 t_acc["chainTimeSec"] = max(90, q.chain_len * 60)
         if q.starter_pos:
-            twp: dict[str, Any] = {"mapId": map_id, "x": q.starter_pos[0], "y": q.starter_pos[1]}
+            twp: dict[str, Any] = {"mapId": s_map, "x": q.starter_pos[0], "y": q.starter_pos[1]}
             if q.starter_type == "item" and q.starter_spots:
                 twp["spots"] = [[s[0], s[1]] for s in q.starter_spots]
             t_acc["waypoint"] = twp
         if oi_accept:
             t_acc["onlyIf"] = dict(oi_accept)
-        steps[accept_idx]["tasks"].append(t_acc)
+        parts[acc_loc[0]][1]["steps"][acc_loc[1]]["tasks"].append(t_acc)
 
-        cur_idx = accept_idx
-
-        # 2. Vendor items (if any)
-        for vi in q.vendor_items:
-            v_idx = _best_attach_step_idx(
-                steps,
-                vi["pos"],
-                map_id,
-                cur_idx,
-                prefer_npc_id=vi["vendorNpcId"],
-            )
+        # 2. Vendor items
+        for vi, v_map, v_loc in vendor_plan:
+            oi_v = add_quests_active(oi_base, q.id) if v_loc[0] != acc_loc[0] else oi_base
             vt: dict[str, Any] = {
                 "type": "item",
                 "itemId": vi["itemId"],
@@ -2747,63 +2834,77 @@ def attach_profession_quests(
                 "vendorNpcId": vi["vendorNpcId"],
                 "vendorName": vi["vendorName"],
                 "label": f"Buy {vi['count']}x [{vi['itemName']}] from {vi['vendorName']} (for [{q.name}])",
-                "waypoint": {"mapId": map_id, "x": vi["pos"][0], "y": vi["pos"][1]},
+                "waypoint": {"mapId": v_map, "x": vi["pos"][0], "y": vi["pos"][1]},
             }
-            if oi:
-                vt["onlyIf"] = dict(oi)
-            steps[v_idx]["tasks"].append(vt)
-            cur_idx = max(cur_idx, v_idx)
+            if oi_v:
+                vt["onlyIf"] = dict(oi_v)
+            parts[v_loc[0]][1]["steps"][v_loc[1]]["tasks"].append(vt)
 
-        # 3. Complete task (if non-auto-complete)
-        if not q.is_auto_complete and q.objectives and q.camp_centroid:
-            comp_idx = _best_attach_step_idx(steps, q.camp_centroid, map_id, cur_idx)
-            t_comp: dict[str, Any] = {
-                "type": "complete",
-                "questId": q.id,
-                "label": q.objectives[0].label if len(q.objectives) == 1 else f"Complete [{q.name}]",
-            }
-            if len(q.objectives) == 1:
-                albl = q.objectives[0].arrow_label
-                if albl and albl != t_comp["label"]:
-                    t_comp["arrowLabel"] = albl
-            elif len(q.objectives) > 1:
-                obj_labels = [o.label for o in q.objectives if o.label]
-                if obj_labels:
-                    t_comp["objectives"] = obj_labels
-                obj_arrow_labels = [o.arrow_label or o.label for o in q.objectives]
-                if obj_arrow_labels and obj_arrow_labels != obj_labels:
-                    t_comp["objectiveArrowLabels"] = obj_arrow_labels
-                comb_arrow = combine_effort_labels(obj_arrow_labels)
-                if comb_arrow and comb_arrow != t_comp["label"]:
-                    t_comp["arrowLabel"] = comb_arrow
-                obj_wps: list[dict[str, Any]] = []
-                for o in q.objectives:
+        # 3. Complete task(s)
+        for grp_objs, o_map, c_loc in comp_plan:
+            oi_c = add_quests_active(oi_base, q.id) if c_loc[0] != acc_loc[0] else oi_base
+            if grp_objs is None:
+                t_comp: dict[str, Any] = {
+                    "type": "complete",
+                    "questId": q.id,
+                    "label": q.objectives[0].label if len(q.objectives) == 1 else f"Complete [{q.name}]",
+                }
+                if len(q.objectives) == 1:
+                    albl = q.objectives[0].arrow_label
+                    if albl and albl != t_comp["label"]:
+                        t_comp["arrowLabel"] = albl
+                elif len(q.objectives) > 1:
+                    obj_labels = [o.label for o in q.objectives if o.label]
+                    if obj_labels:
+                        t_comp["objectives"] = obj_labels
+                    obj_arrow_labels = [o.arrow_label or o.label for o in q.objectives]
+                    if obj_arrow_labels and obj_arrow_labels != obj_labels:
+                        t_comp["objectiveArrowLabels"] = obj_arrow_labels
+                    comb_arrow = combine_effort_labels(obj_arrow_labels)
+                    if comb_arrow and comb_arrow != t_comp["label"]:
+                        t_comp["arrowLabel"] = comb_arrow
+                    obj_wps: list[dict[str, Any]] = []
+                    for o in q.objectives:
+                        if o.centroid:
+                            owp: dict[str, Any] = {"mapId": o_map, "x": o.centroid[0], "y": o.centroid[1]}
+                            if o.spots:
+                                owp["spots"] = [[s[0], s[1]] for s in o.spots]
+                            obj_wps.append(owp)
+                    if len(obj_wps) == len(q.objectives):
+                        t_comp["objectiveWaypoints"] = obj_wps
+                if q.camp_centroid:
+                    twp = {"mapId": o_map, "x": q.camp_centroid[0], "y": q.camp_centroid[1]}
+                    if q.camp_spots:
+                        twp["spots"] = [[s[0], s[1]] for s in q.camp_spots]
+                    t_comp["waypoint"] = twp
+                if q.target_npcs:
+                    t_comp["npcIds"] = sorted(q.target_npcs)[:6]
+                if oi_c:
+                    t_comp["onlyIf"] = dict(oi_c)
+                parts[c_loc[0]][1]["steps"][c_loc[1]]["tasks"].append(t_comp)
+            else:
+                for o in grp_objs:
+                    t_obj: dict[str, Any] = {
+                        "type": "complete",
+                        "questId": q.id,
+                        "objIndex": o.obj_order,
+                        "label": o.label or f"Complete [{q.name}]",
+                    }
+                    if o.arrow_label and o.arrow_label != t_obj["label"]:
+                        t_obj["arrowLabel"] = o.arrow_label
                     if o.centroid:
-                        owp: dict[str, Any] = {"mapId": map_id, "x": o.centroid[0], "y": o.centroid[1]}
+                        twp = {"mapId": o_map, "x": o.centroid[0], "y": o.centroid[1]}
                         if o.spots:
-                            owp["spots"] = [[s[0], s[1]] for s in o.spots]
-                        obj_wps.append(owp)
-                if len(obj_wps) == len(q.objectives):
-                    t_comp["objectiveWaypoints"] = obj_wps
-            twp = {"mapId": map_id, "x": q.camp_centroid[0], "y": q.camp_centroid[1]}
-            if q.camp_spots:
-                twp["spots"] = [[s[0], s[1]] for s in q.camp_spots]
-            t_comp["waypoint"] = twp
-            if q.target_npcs:
-                t_comp["npcIds"] = sorted(q.target_npcs)[:6]
-            if oi:
-                t_comp["onlyIf"] = dict(oi)
-            steps[comp_idx]["tasks"].append(t_comp)
-            cur_idx = max(cur_idx, comp_idx)
+                            twp["spots"] = [[s[0], s[1]] for s in o.spots]
+                        t_obj["waypoint"] = twp
+                    if o.target_npcs:
+                        t_obj["npcIds"] = sorted(o.target_npcs)[:6]
+                    if oi_c:
+                        t_obj["onlyIf"] = dict(oi_c)
+                    parts[c_loc[0]][1]["steps"][c_loc[1]]["tasks"].append(t_obj)
 
         # 4. Turnin task
-        turnin_idx = _best_attach_step_idx(
-            steps,
-            q.finisher_pos,
-            map_id,
-            cur_idx,
-            prefer_npc_id=q.finisher_id if q.finisher_type == "npc" else None,
-        )
+        oi_t = add_quests_active(oi_base, q.id) if turn_loc[0] != acc_loc[0] else oi_base
         t_turn: dict[str, Any] = {
             "type": "turnin",
             "questId": q.id,
@@ -2818,15 +2919,54 @@ def attach_profession_quests(
             if q.finisher_name:
                 t_turn["arrowLabel"] = f"Interact with {q.finisher_name}"
         if q.finisher_pos:
-            t_turn["waypoint"] = {"mapId": map_id, "x": q.finisher_pos[0], "y": q.finisher_pos[1]}
-        if oi:
-            t_turn["onlyIf"] = dict(oi)
-        steps[turnin_idx]["tasks"].append(t_turn)
+            t_turn["waypoint"] = {"mapId": f_map, "x": q.finisher_pos[0], "y": q.finisher_pos[1]}
+        if oi_t:
+            t_turn["onlyIf"] = dict(oi_t)
+        parts[turn_loc[0]][1]["steps"][turn_loc[1]]["tasks"].append(t_turn)
 
-        turnin_step_idx[q.id] = turnin_idx
+        turnin_loc[q.id] = turn_loc
         attached_count += 1
 
+    # Insert optional AH shopping list tasks at start of each affected part
+    for p_idx, prof_ah_tasks in ah_by_part.items():
+        if not prof_ah_tasks:
+            continue
+        p_steps = parts[p_idx][1]["steps"]
+        if p_steps and p_steps[0].get("title") == "AH / Crafting Shopping List":
+            p_steps[0]["tasks"].extend(prof_ah_tasks)
+        else:
+            p_steps.insert(0, {
+                "id": "s000",
+                "title": "AH / Crafting Shopping List",
+                "note": "Optional: grab these crafted/AH items before heading into the zone.",
+                "tasks": prof_ah_tasks,
+            })
+            for i, st in enumerate(p_steps, start=1):
+                st["id"] = f"s{i:03d}"
+
     return attached_count
+
+
+def attach_profession_quests(
+    guide: dict[str, Any],
+    prof_quests: dict[int, QuestInfo],
+    map_id: int,
+    faction: str,
+    skip_grey: bool = True,
+    allow_ah: bool = False,
+) -> int:
+    """Attach profession-gated quests onto nearby existing steps with `onlyIf.skills`.
+
+    Does not alter the optimal step sequence or waypoints computed for main quests.
+    Returns the number of profession quests attached.
+    """
+    return attach_profession_quests_across_parts(
+        [(map_id, guide)],
+        prof_quests,
+        faction,
+        skip_grey=skip_grey,
+        allow_ah=allow_ah,
+    )
 
 
 def attach_class_quests(
@@ -3934,6 +4074,8 @@ def compile_multi_zone_guides(
             zone_graveyards[mid] = load_graveyards(conn, mid)
 
     # Pull in cross-map quests whose starter and finisher are on different maps within map_ids
+    cross_map_prof_quests: dict[int, QuestInfo] = {}
+    cross_map_class_quests: dict[int, QuestInfo] = {}
     if len(map_ids) > 1:
         cross_map_all = load_cross_map_quests(
             conn, map_ids, faction, race, min_level, max_level, all_loaded_qids,
@@ -3941,13 +4083,16 @@ def compile_multi_zone_guides(
         )
         if cross_map_all:
             cm_main, cm_prof = partition_profession_quests(cross_map_all)
+            if player_class:
+                cm_cls: dict[int, QuestInfo] = {}
+            else:
+                cm_main, cm_cls = partition_class_quests(cm_main)
             all_loaded_qids.update(cross_map_all.keys())
             for qid, q in cm_main.items():
                 s_mid = q.starter_map_id or map_ids[0]
                 zone_quests.setdefault(s_mid, {})[qid] = q
-            for qid, q in cm_prof.items():
-                s_mid = q.starter_map_id or map_ids[0]
-                zone_prof_quests.setdefault(s_mid, {})[qid] = q
+            cross_map_prof_quests.update(cm_prof)
+            cross_map_class_quests.update(cm_cls)
 
     for mid in map_ids:
         cross_zone_pickups_by_map[mid] = (
@@ -3969,29 +4114,50 @@ def compile_multi_zone_guides(
     # and clean external_prereq_* for any prerequisites now satisfied in-tour.
     q_by_id = {qid: q for qdict in zone_quests.values() for qid, q in qdict.items()}
     all_qids = set(q_by_id.keys())
-    if len(zone_quests) > 1 and all_qids:
+    side_q_by_id: dict[int, QuestInfo] = {}
+    for qdict in zone_prof_quests.values():
+        side_q_by_id.update(qdict)
+    for qdict in zone_class_quests.values():
+        side_q_by_id.update(qdict)
+    side_q_by_id.update(cross_map_prof_quests)
+    side_q_by_id.update(cross_map_class_quests)
+    all_combined_qids = all_qids | set(side_q_by_id.keys())
+    if all_combined_qids and (len(zone_quests) > 1 or cross_map_prof_quests or cross_map_class_quests):
         raw_single_mz: dict[int, list[int]] = defaultdict(list)
         raw_group_mz: dict[int, list[int]] = defaultdict(list)
         raw_exclusive_mz: dict[int, list[int]] = defaultdict(list)
         for qid, ptype, tid in conn.execute("SELECT quest_id, prereq_type, target_quest_id FROM quest_prereqs"):
-            if qid in all_qids:
+            if qid in all_combined_qids:
                 if ptype == "single":
                     raw_single_mz[qid].append(tid)
                 elif ptype == "group":
                     raw_group_mz[qid].append(tid)
                 elif ptype == "exclusive":
                     raw_exclusive_mz[qid].append(tid)
-        for qid, qi in q_by_id.items():
-            in_single = [p for p in raw_single_mz[qid] if p in all_qids]
-            ext_single = [p for p in raw_single_mz[qid] if p not in all_qids]
-            in_group = [p for p in raw_group_mz[qid] if p in all_qids]
-            ext_group = [p for p in raw_group_mz[qid] if p not in all_qids]
-            qi.prereq_single = in_single
-            qi.prereq_group = in_group
-            qi.external_prereq_single = ext_single if not in_single else []
-            qi.external_prereq_group = ext_group
-            qi.exclusive_to = [p for p in raw_exclusive_mz[qid] if p in all_qids]
-        _recompute_chain_metrics(q_by_id)
+        if len(zone_quests) > 1 and all_qids:
+            for qid, qi in q_by_id.items():
+                in_single = [p for p in raw_single_mz[qid] if p in all_qids]
+                ext_single = [p for p in raw_single_mz[qid] if p not in all_qids]
+                in_group = [p for p in raw_group_mz[qid] if p in all_qids]
+                ext_group = [p for p in raw_group_mz[qid] if p not in all_qids]
+                qi.prereq_single = in_single
+                qi.prereq_group = in_group
+                qi.external_prereq_single = ext_single if not in_single else []
+                qi.external_prereq_group = ext_group
+                qi.exclusive_to = [p for p in raw_exclusive_mz[qid] if p in all_qids]
+            _recompute_chain_metrics(q_by_id)
+        if side_q_by_id:
+            for qid, qi in side_q_by_id.items():
+                in_single = [p for p in raw_single_mz[qid] if p in all_combined_qids]
+                ext_single = [p for p in raw_single_mz[qid] if p not in all_combined_qids]
+                in_group = [p for p in raw_group_mz[qid] if p in all_combined_qids]
+                ext_group = [p for p in raw_group_mz[qid] if p not in all_combined_qids]
+                qi.prereq_single = in_single
+                qi.prereq_group = in_group
+                qi.external_prereq_single = ext_single if not in_single else []
+                qi.external_prereq_group = ext_group
+                qi.exclusive_to = [p for p in raw_exclusive_mz[qid] if p in all_combined_qids]
+            _recompute_chain_metrics(side_q_by_id)
 
     conn.close()
 
@@ -4053,6 +4219,7 @@ def compile_multi_zone_guides(
     # Attach profession, cross-zone, and foreign-zone tasks on the first visit to each map
     attached_maps: set[int] = set()
     guides: list[dict[str, Any]] = []
+    lowered_parts: list[tuple[int, dict[str, Any]]] = []
     for mid, guide, stats in lowered:
         if mid not in attached_maps:
             attached_maps.add(mid)
@@ -4071,6 +4238,17 @@ def compile_multi_zone_guides(
         if player_class:
             guide["classes"] = [player_class]
         guides.append(guide)
+        lowered_parts.append((mid, guide))
+
+    # Attach cross-map profession/class quests across the matching-map guide parts in visit order
+    if cross_map_prof_quests:
+        attach_profession_quests_across_parts(
+            lowered_parts, cross_map_prof_quests, faction, skip_grey=skip_grey, allow_ah=allow_ah
+        )
+    if cross_map_class_quests:
+        attach_profession_quests_across_parts(
+            lowered_parts, cross_map_class_quests, faction, skip_grey=skip_grey, allow_ah=allow_ah
+        )
 
     annotate_ux_notes(guides, {qid: q.name for qid, q in graph.quests.items()})
     for guide in guides:
