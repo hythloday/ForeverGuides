@@ -1965,4 +1965,151 @@ do
     "Ironforge must have complete+turnin for q=96055, got count=" .. tostring(#if96055Types))
 end
 
+-- 35. AutoAccept must still accept newly-unlocked optional dungeon pickups on a just-completed hub step
+do
+  local optDungeonGuide = {
+    id = "test_optional_dungeon_pickup",
+    title = "Optional Dungeon Pickup Test",
+    faction = "Alliance",
+    steps = {
+      {
+        id = "s_skipped",
+        title = "Skipped Step",
+        onlyIf = { classes = { "WARRIOR" } },
+        tasks = {
+          {
+            type = "accept",
+            questId = 88001,
+            label = "Accept [Wrong Class Optional] (Dungeon)",
+            optional = true,
+          },
+        },
+      },
+      {
+        id = "s_farsen",
+        title = "Hub: Earthseer Farsen",
+        waypoint = { mapId = 1426, x = 0.6487, y = 0.5847 },
+        tasks = {
+          {
+            type = "turnin",
+            questId = 96390,
+            label = "Turn in [Nip 'Em in the Bud]",
+            npcId = 264936,
+            npcName = "Earthseer Farsen",
+            onlyIf = { maxLevel = 20 },
+          },
+          {
+            type = "turnin",
+            questId = 96391,
+            label = "Turn in [Underground Map]",
+            npcId = 264936,
+            npcName = "Earthseer Farsen",
+            onlyIf = { questsActive = { 96391 }, maxLevel = 23 },
+          },
+          {
+            type = "accept",
+            questId = 96393,
+            label = "Accept [Old Ironforge Incursion] (The Hall of Thanes)",
+            npcId = 264936,
+            npcName = "Earthseer Farsen",
+            optional = true,
+            onlyIf = { questsCompleted = { 96391 }, maxLevel = 23 },
+          },
+          {
+            type = "accept",
+            questId = 88002,
+            label = "Loot [Optional Drop Starter]",
+            itemId = 247834,
+            optional = true,
+          },
+        },
+      },
+      {
+        id = "s_travel",
+        title = "Travel to Loch Modan",
+        tasks = {
+          { type = "goto", label = "Travel to Loch Modan", waypoint = { mapId = 1426, x = 0.5, y = 0.5 } },
+        },
+      },
+    },
+  }
+  ns.guides[optDungeonGuide.id] = optDungeonGuide
+  ForeverGuideCharDB.activeGuideId = optDungeonGuide.id
+  ForeverGuideCharDB.manualDone = {}
+  ForeverGuideCharDB.autoAccept = true
+  ForeverGuideCharDB.autoTurnin = true
+
+  state.race = "Gnome"
+  state.class = "WARLOCK"
+  state.level = 12
+  state.completed = { [96390] = true }
+  state.active = { [96391] = true }
+  ns.ResetAutoAcceptSession()
+
+  C_GossipInfo.GetActiveQuests = function() return gossipActiveQuests end
+  C_GossipInfo.GetAvailableQuests = function() return gossipQuests end
+  C_GossipInfo.SelectAvailableQuest = function(qid) selectedGossipQuestId = qid end
+
+  -- Before turning in 96391, 96393 is gated by questsCompleted={96391}
+  local preById = ns.GetStepAcceptQuests()
+  assert(not (preById and preById[96393]), "96393 must not be offered before 96391 is turned in")
+
+  -- Turn in 96391 via HandleQuestComplete -> before QUEST_TURNED_IN fires, pendingTurnin=96391
+  -- unlocks 96393 even though assuming 96391 complete advances the active step to s_travel!
+  currentNpcGuid = "Creature-0-0-0-0-264936-000001"
+  detailQuestId = 96391
+  detailQuestTitle = "Underground Map"
+  questChoiceCount = 0
+  local prevAccepted = acceptedCount
+  assert(ns.HandleQuestComplete() == true, "Should auto-complete 96391")
+  gossipActiveQuests = {}
+  gossipQuests = { { questID = 96393, title = "Old Ironforge Incursion" } }
+  selectedGossipQuestId = nil
+  now = now + 0.1
+  assert(ns.HandleGossipShow() == true and selectedGossipQuestId == 96393,
+    "GOSSIP_SHOW during pendingTurnin race must select newly-unlocked optional dungeon quest 96393")
+
+  -- Now QUEST_TURNED_IN(96391) fires and s_farsen is complete (active step is s_travel)
+  state.active[96391] = nil
+  state.completed[96391] = true
+  ns.HandleQuestTurnedIn(96391)
+  local visAfter = ns.GetVisibleSteps(optDungeonGuide, 1)
+  assert(visAfter[1] and visAfter[1].id == "s_travel", "Active step should have advanced to s_travel")
+
+  local postById, postByTitle = ns.GetStepAcceptQuests()
+  assert(postById and postById[96393] == true and postByTitle["Old Ironforge Incursion"] == true,
+    "GetStepAcceptQuests must include newly-unlocked optional dungeon quest 96393 from completed s_farsen")
+  assert(not postById[88001], "Must not include optional quest from step skipped by step.onlyIf")
+  assert(not postById[88002], "Must not include optional item-drop quest from preceding step")
+
+  -- QUEST_DETAIL accepts 96393, then subsequent gossip with only unrelated quest auto-closes
+  detailQuestId = 96393
+  detailQuestTitle = "Old Ironforge Incursion"
+  assert(ns.HandleQuestDetail() == true and acceptedCount == prevAccepted + 1,
+    "HandleQuestDetail must accept newly-unlocked optional dungeon quest 96393")
+  assert(ns.HandleQuestAccepted(1, 96393) == true)
+  state.active[96393] = true
+  local afterAcceptById = ns.GetStepAcceptQuests()
+  assert(not (afterAcceptById and afterAcceptById[96393]), "Accepted 96393 must no longer be in GetStepAcceptQuests")
+  local prevClosed = closedGossipCount
+  gossipQuests = { { questID = 99999, title = "Unrelated" } }
+  now = now + 0.2
+  assert(ns.HandleGossipShow() == true and closedGossipCount == prevClosed + 1,
+    "Should auto-close gossip after accepting optional dungeon quest")
+
+  -- Grey guard: at Lvl 25 (> maxLevel 23), 96393 must NOT be auto-accepted
+  state.active[96393] = nil
+  state.level = 25
+  local greyOptById = ns.GetStepAcceptQuests()
+  assert(not (greyOptById and greyOptById[96393]), "Grey optional dungeon quest 96393 must not be included at Lvl 25")
+
+  -- Final-step case: when the completed hub was the very last step (no visible steps left)
+  state.level = 12
+  optDungeonGuide.steps[3] = nil
+  assert(#ns.GetVisibleSteps(optDungeonGuide, 1) == 0, "Guide should have no visible steps left")
+  local endById = ns.GetStepAcceptQuests()
+  assert(endById and endById[96393] == true,
+    "GetStepAcceptQuests must still include unlocked optional dungeon quest when guide has no remaining steps")
+end
+
 print("ALL ADDON ENGINE, AUTO-ACCEPT, DEBUG & COMPILED GUIDE TESTS PASSED (" .. #guideFiles .. " guides verified)")

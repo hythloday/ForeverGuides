@@ -99,14 +99,18 @@ function ns.ShouldAutoTurnin()
   return true
 end
 
-local function collectStepTasks(guide, step, taskType, byId, byTitle)
+local function collectStepTasks(guide, step, taskType, byId, byTitle, optionalOnly)
   if not step or not step.tasks then
+    return false
+  end
+  if not ns.EvalOnlyIf(step.onlyIf) then
     return false
   end
   local found = false
   for ti = 1, #step.tasks do
     local task = step.tasks[ti]
-    if task.type == taskType and task.questId and ns.EvalOnlyIf(task.onlyIf, task) then
+    local okOptional = (not optionalOnly) or (task.optional == true and not task.itemId)
+    if task.type == taskType and task.questId and okOptional and ns.EvalOnlyIf(task.onlyIf, task) then
       local done = ns.EvalTask(guide.id, step, ti, task)
       if not done then
         byId[task.questId] = true
@@ -123,33 +127,48 @@ end
 
 -- Returns lookup tables (byId, byTitle) of incomplete, applicable tasks of the given type
 -- ("accept" or "turnin") in the active guide's current visible step (and later steps when
--- includeLaterSteps is true), or nil if none apply.
-local function getStepQuests(taskType, includeLaterSteps)
+-- includeLaterSteps is true, or optional NPC pickups on preceding completed steps when
+-- includePrecedingOptional is true), or nil if none apply.
+local function getStepQuests(taskType, includeLaterSteps, includePrecedingOptional)
   local guide = ns.GetActiveGuide and ns.GetActiveGuide()
   if not guide or not ns.GetVisibleSteps then
     return nil, nil
   end
   local visible = ns.GetVisibleSteps(guide, 1)
   local step = visible and visible[1]
-  if not step then
-    return nil, nil
-  end
 
   local byId = {}
   local byTitle = {}
-  local hasAny = collectStepTasks(guide, step, taskType, byId, byTitle)
+  local hasAny = false
 
-  if includeLaterSteps and guide.steps then
-    local startIdx = nil
-    for si = 1, #guide.steps do
-      if guide.steps[si] == step then
-        startIdx = si + 1
-        break
+  if step then
+    hasAny = collectStepTasks(guide, step, taskType, byId, byTitle, false)
+  end
+
+  if guide.steps then
+    local activeIdx = nil
+    if step then
+      for si = 1, #guide.steps do
+        if guide.steps[si] == step then
+          activeIdx = si
+          break
+        end
+      end
+    else
+      activeIdx = #guide.steps + 1
+    end
+
+    if includePrecedingOptional and activeIdx and activeIdx > 1 then
+      for si = 1, activeIdx - 1 do
+        if collectStepTasks(guide, guide.steps[si], taskType, byId, byTitle, true) then
+          hasAny = true
+        end
       end
     end
-    if startIdx then
-      for si = startIdx, #guide.steps do
-        if collectStepTasks(guide, guide.steps[si], taskType, byId, byTitle) then
+
+    if includeLaterSteps and activeIdx then
+      for si = activeIdx + 1, #guide.steps do
+        if collectStepTasks(guide, guide.steps[si], taskType, byId, byTitle, false) then
           hasAny = true
         end
       end
@@ -163,7 +182,7 @@ local function getStepQuests(taskType, includeLaterSteps)
 end
 
 function ns.GetStepAcceptQuests()
-  return getStepQuests("accept", false)
+  return getStepQuests("accept", false, true)
 end
 
 local function getStepAcceptQuestsWithAssumed(assumedQuestId)
@@ -178,7 +197,7 @@ local function getStepAcceptQuestsWithAssumed(assumedQuestId)
 end
 
 function ns.GetStepTurninQuests()
-  return getStepQuests("turnin", true)
+  return getStepQuests("turnin", true, false)
 end
 
 -- Returns lookup tables (byId, byTitle) of ready repeatable helper turn-in quests
