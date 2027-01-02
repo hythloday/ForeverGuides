@@ -84,14 +84,15 @@ vis = ns.GetVisibleSteps(active, 4)
 assert(vis[1].id == "s002", "Expected auto-advance to merged camp s002, got " .. tostring(vis[1].id))
 
 -- 5. Verify merged camp arrow target:
---    With 3 incomplete tasks in s002, arrow points to overlap centroid with effort-phrased label (not quest name)
+--    With incomplete tasks in merged camp s002 (q=7 + q=33), arrow points to overlap centroid with effort-phrased label
 local wpAll = ns.ResolveArrowTarget(active, vis[1])
 assert(wpAll and wpAll.mapId == 1429, "Expected valid arrow target on Elwynn")
-assert(wpAll.label == "Kill Wolves & Kobolds", "Expected effort-phrased merged camp arrow label, got " .. tostring(wpAll.label))
+assert(wpAll.label == "Kill Kobold Vermin & Wolves", "Expected effort-phrased merged camp arrow label, got " .. tostring(wpAll.label))
 
---    Finish 2 of the 3 tasks in s002 (leave only item-started accept 91741) -> arrow switches to 91741's waypoint & effort label!
+--    Finish q=7 and q=33 -> advances to item-started accept 91741 (Nibbled-On Book) with effort label 'Kill Kobolds'
 state.completed[7] = true
 state.completed[33] = true
+vis = ns.GetVisibleSteps(active, 4)
 local wpLast = ns.ResolveArrowTarget(active, vis[1])
 assert(wpLast and wpLast.label == "Kill Kobolds", "Expected effort arrow label 'Kill Kobolds' for 91741, got " .. tostring(wpLast and wpLast.label))
 
@@ -101,11 +102,11 @@ local wpInBags = ns.ResolveArrowTarget(active, vis[1])
 assert(wpInBags and wpInBags.label == "Use Nibbled-On Book", "Expected 'Use Nibbled-On Book' when item is in bags, got " .. tostring(wpInBags and wpInBags.label))
 state.items[247834] = nil
 
---    Loot & accept 91741 -> s002 completes, advancing to s003 (which has Lvl 2 class trainers!)
+--    Loot & accept 91741 -> advances to Marshal McBride hub (which has Lvl 2 class trainers!)
 state.active[91741] = true
 state.level = 2
 vis = ns.GetVisibleSteps(active, 2)
-assert(vis[1].id == "s003", "Expected advance to s003, got " .. tostring(vis[1].id))
+assert(vis[1] and vis[1].title == "Hub: Marshal McBride", "Expected advance to Marshal McBride hub, got " .. tostring(vis[1] and vis[1].title))
 
 -- 6. Verify class-filtered trainer task: Mage sees ONLY Mage trainer, and lastTrainedLevel auto-skips it
 local visibleTrainers = 0
@@ -707,7 +708,7 @@ state.xp = 4200
 state.mapId = 1436
 state.x = 0.5642
 state.y = 0.4762
-state.completed = {}
+state.completed = { [151] = true }
 state.active = { [65] = true }
 state.objectives = {}
 ForeverGuideCharDB.manualDone = { ["alliance_westfall_10_20:s001:99"] = true }
@@ -1206,6 +1207,12 @@ do
   -- 18. Verify foreign-zone conditional objective (Humble Beginnings q=399 at Alexston Farmstead)
   local sHumble = findStepByTask(wf, 399, "complete")
   assert(sHumble ~= nil, "Expected Humble Beginnings (q=399) complete step in Westfall guide")
+  -- Isolate q=399 if it was merged with a nearby camp task (e.g. q=9 Harvest Watchers)
+  for _, t in ipairs(sHumble.tasks) do
+    if t.questId and t.questId ~= 399 then
+      state.completed[t.questId] = true
+    end
+  end
   state.active[399] = nil
   state.completed[399] = nil
   state.objectives[399] = nil
@@ -1256,22 +1263,50 @@ do
   assert(sFootlocker and ns.FormatStepTitle(sFootlocker, wf.id) == "Interact with Captain's Footlocker",
     "Expected object hub summary title to use effort label, got " .. tostring(sFootlocker and ns.FormatStepTitle(sFootlocker, wf.id)))
 
-  -- Dynamic narrowing on Elwynn s002 as tasks complete
+  -- Dynamic narrowing on Elwynn s002 & 91741 step as tasks complete
   local elw = ns.guides["alliance_elwynn_01_12"]
   local sElwCamp = findStepById(elw, "s002")
+  local sElwBook = findStepByTask(elw, 91741, "accept")
+  assert(sElwCamp and sElwBook, "Expected Elwynn s002 and Nibbled-On Book (91741) step")
   state.level = 2
   state.completed = {}
   state.active = { [7] = true, [33] = true }
   state.items = {}
-  assert(ns.FormatStepTitle(sElwCamp, elw.id) == "Kill Wolves & Kobolds",
-    "Expected 'Kill Wolves & Kobolds' for Elwynn s002, got " .. tostring(ns.FormatStepTitle(sElwCamp, elw.id)))
+  assert(ns.FormatStepTitle(sElwCamp, elw.id) == "Kill Kobold Vermin & Wolves",
+    "Expected 'Kill Kobold Vermin & Wolves' for Elwynn s002, got " .. tostring(ns.FormatStepTitle(sElwCamp, elw.id)))
+  state.completed[7] = true
+  assert(ns.FormatStepTitle(sElwCamp, elw.id) == "Kill Wolves",
+    "Expected 'Kill Wolves' after finishing Kobold Vermin, got " .. tostring(ns.FormatStepTitle(sElwCamp, elw.id)))
+  state.completed[33] = true
+  assert(ns.FormatStepTitle(sElwBook, elw.id) == "Kill Kobolds",
+    "Expected 'Kill Kobolds' for Nibbled-On Book step, got " .. tostring(ns.FormatStepTitle(sElwBook, elw.id)))
+  state.items[247834] = 1
+  assert(ns.FormatStepTitle(sElwBook, elw.id) == "Use Nibbled-On Book",
+    "Expected 'Use Nibbled-On Book' once item is in bags, got " .. tostring(ns.FormatStepTitle(sElwBook, elw.id)))
+  state.items = {}
+
+  -- Family-collapsing dynamic narrowing (Kill Kobold Vermin + Kill Wolves + Kill Kobolds -> Kill Wolves & Kobolds)
+  local syntheticFamilyStep = {
+    id = "s_family_narrow",
+    title = "Nibbled-On Book (+2 merged)",
+    tasks = {
+      { type = "complete", questId = 7, label = "Kill Kobold Vermin" },
+      { type = "complete", questId = 33, label = "Collect Tough Wolf Meat", arrowLabel = "Kill Wolves" },
+      { type = "accept", questId = 91741, label = "Loot & use [Nibbled-On Book]", arrowLabel = "Kill Kobolds", itemId = 247834, optional = true },
+    },
+  }
+  state.completed = {}
+  state.active = { [7] = true, [33] = true }
+  state.items = {}
+  assert(ns.FormatStepTitle(syntheticFamilyStep, "synthetic_family") == "Kill Wolves & Kobolds",
+    "Expected family-collapsed 'Kill Wolves & Kobolds', got " .. tostring(ns.FormatStepTitle(syntheticFamilyStep, "synthetic_family")))
   state.completed[7] = true
   state.completed[33] = true
-  assert(ns.FormatStepTitle(sElwCamp, elw.id) == "Kill Kobolds",
-    "Expected 'Kill Kobolds' after finishing Wolves & Vermin, got " .. tostring(ns.FormatStepTitle(sElwCamp, elw.id)))
+  assert(ns.FormatStepTitle(syntheticFamilyStep, "synthetic_family") == "Kill Kobolds",
+    "Expected 'Kill Kobolds' after finishing Wolves & Vermin, got " .. tostring(ns.FormatStepTitle(syntheticFamilyStep, "synthetic_family")))
   state.items[247834] = 1
-  assert(ns.FormatStepTitle(sElwCamp, elw.id) == "Use Nibbled-On Book",
-    "Expected 'Use Nibbled-On Book' once item is in bags, got " .. tostring(ns.FormatStepTitle(sElwCamp, elw.id)))
+  assert(ns.FormatStepTitle(syntheticFamilyStep, "synthetic_family") == "Use Nibbled-On Book",
+    "Expected 'Use Nibbled-On Book' once item is in bags, got " .. tostring(ns.FormatStepTitle(syntheticFamilyStep, "synthetic_family")))
   state.items = {}
 
   -- Static dungeon/special titles remain intact
