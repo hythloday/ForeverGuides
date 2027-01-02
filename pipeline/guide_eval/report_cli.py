@@ -135,7 +135,8 @@ def format_compare_cli(
         g_width = max(24, min(46, max(len(gid) for gid in guides_map)))
         header = (
             f"{'Guide':<{g_width}} | {'Steps':>9} | {'Hubs':>7} | {'Merged':>7} | "
-            f"{'Quests':>8} | {'Walk (yds)':>11} | {'Walk Δ':>13} | {'Log':>5} | {'Lvl':>5} | {'Inv':>5} | {'Status'}"
+            f"{'Quests':>8} | {'Task (yds)':>10} | {'Task Δ':>13} | {'Step Δ':>13} | "
+            f"{'MaxIntra':>10} | {'Log':>5} | {'Lvl':>5} | {'Inv':>5} | {'Status'}"
         )
         lines.append(header)
         lines.append("-" * len(header))
@@ -145,6 +146,8 @@ def format_compare_cli(
         tot_merged_b = tot_merged_a = 0
         tot_q_b = tot_q_a = 0
         tot_yds_b = tot_yds_a = 0.0
+        tot_tyds_b = tot_tyds_a = 0.0
+        max_intra_b = max_intra_a = 0.0
 
         for gid, entry in guides_map.items():
             bm = entry["metrics_before"]
@@ -161,6 +164,16 @@ def format_compare_cli(
             tot_q_a += am.get("quests_turned_in", 0)
             tot_yds_b += bm.get("walk_yards", 0.0)
             tot_yds_a += am.get("walk_yards", 0.0)
+            tyds_b = bm.get("task_walk_yards", bm.get("walk_yards", 0.0))
+            tyds_a = am.get("task_walk_yards", am.get("walk_yards", 0.0))
+            tot_tyds_b += tyds_b
+            tot_tyds_a += tyds_a
+            intra_b = bm.get("max_intra_step_yards", 0.0)
+            intra_a = am.get("max_intra_step_yards", 0.0)
+            if intra_b > max_intra_b:
+                max_intra_b = intra_b
+            if intra_a > max_intra_a:
+                max_intra_a = intra_a
 
             steps_col = f"{am.get('steps', 0)}({d.get('steps', 0):+d})" if d.get("steps", 0) else str(am.get("steps", 0))
             hubs_col = f"{am.get('hub_steps', 0)}({d.get('hub_steps', 0):+d})" if d.get("hub_steps", 0) else str(am.get("hub_steps", 0))
@@ -174,7 +187,14 @@ def format_compare_cli(
                 if d.get("quests_turned_in", 0)
                 else str(am.get("quests_turned_in", 0))
             )
-            yds_a = am.get("walk_yards", 0.0)
+            tyds_d = d.get("task_walk_yards", tyds_a - tyds_b)
+            tyds_pct = d.get("task_walk_yards_pct")
+            if abs(tyds_d) >= 0.5:
+                tpct_s = f" {tyds_pct:+.1f}%" if tyds_pct is not None else ""
+                task_delta_col = f"{tyds_d:+.0f}{tpct_s}"
+            else:
+                task_delta_col = "0"
+
             yds_d = d.get("walk_yards", 0.0)
             yds_pct = d.get("walk_yards_pct")
             if abs(yds_d) >= 0.5:
@@ -182,6 +202,9 @@ def format_compare_cli(
                 walk_delta_col = f"{yds_d:+.0f}{pct_s}"
             else:
                 walk_delta_col = "0"
+
+            intra_d = intra_a - intra_b
+            intra_col = f"{intra_a:.0f}({intra_d:+.0f})" if abs(intra_d) >= 1.0 else f"{intra_a:.0f}"
 
             log_col = str(am.get("peak_active_quests", 0))
             if d.get("peak_active_quests", 0):
@@ -204,7 +227,8 @@ def format_compare_cli(
             gid_disp = gid if len(gid) <= g_width else (gid[: g_width - 1] + "…")
             lines.append(
                 f"{gid_disp:<{g_width}} | {steps_col:>9} | {hubs_col:>7} | {merged_col:>7} | "
-                f"{q_col:>8} | {yds_a:>11.0f} | {walk_delta_col:>13} | {log_col:>5} | {lvl_col:>5} | {inv_col:>5} | {status}"
+                f"{q_col:>8} | {tyds_a:>10.0f} | {task_delta_col:>13} | {walk_delta_col:>13} | "
+                f"{intra_col:>10} | {log_col:>5} | {lvl_col:>5} | {inv_col:>5} | {status}"
             )
 
         if len(guides_map) > 1:
@@ -213,15 +237,21 @@ def format_compare_cli(
             dh = tot_hubs_a - tot_hubs_b
             dm = tot_merged_a - tot_merged_b
             dq = tot_q_a - tot_q_b
+            dty = tot_tyds_a - tot_tyds_b
+            dtpct = ((dty / tot_tyds_b) * 100.0) if tot_tyds_b > 0 else 0.0
+            tot_task_delta = f"{dty:+.0f} {dtpct:+.1f}%" if abs(dty) >= 0.5 else "0"
             dy = tot_yds_a - tot_yds_b
             dpct = ((dy / tot_yds_b) * 100.0) if tot_yds_b > 0 else 0.0
             tot_walk_delta = f"{dy:+.0f} {dpct:+.1f}%" if abs(dy) >= 0.5 else "0"
+            dintra = max_intra_a - max_intra_b
+            tot_intra = f"{max_intra_a:.0f}({dintra:+.0f})" if abs(dintra) >= 1.0 else f"{max_intra_a:.0f}"
             lines.append(
                 f"{'TOTAL':<{g_width}} | {f'{tot_steps_a}({ds:+d})' if ds else str(tot_steps_a):>9} | "
                 f"{f'{tot_hubs_a}({dh:+d})' if dh else str(tot_hubs_a):>7} | "
                 f"{f'{tot_merged_a}({dm:+d})' if dm else str(tot_merged_a):>7} | "
                 f"{f'{tot_q_a}({dq:+d})' if dq else str(tot_q_a):>8} | "
-                f"{tot_yds_a:>11.0f} | {tot_walk_delta:>13} | {'':>5} | {'':>5} | {'':>5} |"
+                f"{tot_tyds_a:>10.0f} | {tot_task_delta:>13} | {tot_walk_delta:>13} | "
+                f"{tot_intra:>10} | {'':>5} | {'':>5} | {'':>5} |"
             )
         lines.append("")
 
@@ -237,6 +267,17 @@ def format_compare_cli(
             lines.append("  No semantic changes.")
             lines.append("")
             continue
+
+        # Task-level walk & intra-step spread summary
+        bm_g = entry["metrics_before"]
+        am_g = entry["metrics_after"]
+        if "task_walk_yards" in bm_g and "task_walk_yards" in am_g:
+            tw_b, tw_a = bm_g["task_walk_yards"], am_g["task_walk_yards"]
+            mi_b, mi_a = bm_g.get("max_intra_step_yards", 0.0), am_g.get("max_intra_step_yards", 0.0)
+            lines.append(
+                f"  Real task-walk: {tw_b:.0f} -> {tw_a:.0f} yds ({tw_a - tw_b:+.0f}) | "
+                f"max intra-step: {mi_b:.0f} -> {mi_a:.0f} yds ({mi_a - mi_b:+.0f})"
+            )
 
         # Solver metrics delta if both available
         sb = (entry.get("solver_before") or {}).get("solver_metrics") or {}
@@ -381,7 +422,9 @@ def format_check_cli(
         status = "FAIL" if errs else ("WARN" if warns else "PASS")
         lines.append(
             f"  [{status:4}] {gid:<46} steps={m.get('steps', 0):>3} quests={m.get('quests_turned_in', 0):>3} "
-            f"yds={m.get('walk_yards', 0):>6.0f} peak_log={m.get('peak_active_quests', 0):>2} "
+            f"task_yds={m.get('task_walk_yards', m.get('walk_yards', 0)):>6.0f} "
+            f"step_yds={m.get('walk_yards', 0):>6.0f} max_intra={m.get('max_intra_step_yards', 0):>4.0f} "
+            f"peak_log={m.get('peak_active_quests', 0):>2} "
             f"(errors={len(errs)}, warnings={len(warns)})"
         )
         for v in vs:

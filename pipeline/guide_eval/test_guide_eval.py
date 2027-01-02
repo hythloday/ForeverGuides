@@ -455,6 +455,97 @@ class TestGuideEval(unittest.TestCase):
             self.assertEqual(Path(cmd[cmd.index("--db") + 1]), db_file)
             self.assertEqual(Path(cmd[cmd.index("--manifest") + 1]), manifest_file)
 
+    def test_task_walk_and_intra_step_yards_expose_hidden_merge_travel(self) -> None:
+        """task_walk_yards and max_intra_step_yards catch real travel hidden inside fake merged steps."""
+        # Fake merged step combining two camps 0.40 apart in Westfall (~1400 yds), with centroid at midpoint (0.50, 0.50)
+        fake_merged = _make_sample_guide(
+            steps=[
+                {
+                    "id": "s001",
+                    "title": "Hub: Start",
+                    "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50},
+                    "tasks": [
+                        {
+                            "type": "accept", "questId": 7, "label": "Accept [A]",
+                            "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50},
+                        },
+                        {
+                            "type": "accept", "questId": 33, "label": "Accept [B]",
+                            "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50},
+                        },
+                    ],
+                },
+                {
+                    "id": "s002",
+                    "title": "Fake Mega-Merge (+1 merged)",
+                    "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50},
+                    "tasks": [
+                        {
+                            "type": "complete", "questId": 7, "label": "Kill North",
+                            "waypoint": {"mapId": 1436, "x": 0.30, "y": 0.50},
+                        },
+                        {
+                            "type": "complete", "questId": 33, "label": "Kill South",
+                            "waypoint": {"mapId": 1436, "x": 0.70, "y": 0.50},
+                        },
+                        # Conditional profession task far away must not distort core task_walk_yards
+                        {
+                            "type": "complete", "questId": 99, "label": "Optional Prof",
+                            "optional": True,
+                            "waypoint": {"mapId": 1436, "x": 0.99, "y": 0.99},
+                        },
+                    ],
+                },
+                {
+                    "id": "s003",
+                    "title": "Death-Skip to Graveyard",
+                    "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50, "radius": 40},
+                    "tasks": [
+                        {
+                            "type": "goto", "label": "Die & res",
+                            "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50, "radius": 40},
+                        }
+                    ],
+                },
+                {
+                    "id": "s004",
+                    "title": "Hub: End",
+                    "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50},
+                    "tasks": [
+                        {
+                            "type": "turnin", "questId": 7, "label": "Turn in [A]",
+                            "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50},
+                        },
+                        {
+                            "type": "turnin", "questId": 33, "label": "Turn in [B]",
+                            "waypoint": {"mapId": 1436, "x": 0.50, "y": 0.50},
+                        },
+                    ],
+                },
+            ]
+        )
+
+        m = compute_guide_metrics(normalize_guide(fake_merged))
+        # Step-centroid walk thinks s001(0.5,0.5) -> s002(0.5,0.5) -> death_skip -> s004(0.5,0.5) is 0 yards!
+        self.assertEqual(m["walk_yards"], 0.0)
+        # Task-walk exposes the true 0.20 (700 yds) + 0.40 (1400 yds) = ~2100 yds walked (death-skip resets before s004)!
+        self.assertAlmostEqual(m["task_walk_yards"], 2100.0, delta=5.0)
+        self.assertAlmostEqual(m["intra_step_yards"], 1400.0, delta=5.0)
+        self.assertAlmostEqual(m["max_intra_step_yards"], 1400.0, delta=5.0)
+
+        # Verify semantic_diff, CLI, and HTML include the new metrics cleanly
+        bn = {"g": normalize_guide(fake_merged)}
+        bm = {"g": m}
+        report = compare_guide_sets(bn, bn, bm, bm, {"g": []}, {"g": []})
+        self.assertIn("task_walk_yards", report["guides"]["g"]["metrics_delta"])
+        self.assertIn("max_intra_step_yards", report["guides"]["g"]["metrics_delta"])
+        cli = format_compare_cli(report, show_unchanged=True)
+        self.assertIn("Task (yds)", cli)
+        self.assertIn("MaxIntra", cli)
+        html_out = render_compare_html(report, bn, bn)
+        self.assertIn("Total Task Walk", html_out)
+        self.assertIn("Max Intra", html_out)
+
 
 if __name__ == "__main__":
     unittest.main()

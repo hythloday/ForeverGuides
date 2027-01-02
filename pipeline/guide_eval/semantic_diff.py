@@ -590,6 +590,9 @@ def compare_guide_sets(
             "quests_turned_in",
             "walk_yards",
             "max_leg_yards",
+            "task_walk_yards",
+            "intra_step_yards",
+            "max_intra_step_yards",
             "peak_active_quests",
             "log_overflow_steps",
             "final_sim_level",
@@ -599,6 +602,10 @@ def compare_guide_sets(
                 delta[k] = diff_val
         if bm.get("walk_yards", 0) > 0 and "walk_yards" in am:
             delta["walk_yards_pct"] = round(((am["walk_yards"] - bm["walk_yards"]) / bm["walk_yards"]) * 100.0, 1)
+        if bm.get("task_walk_yards", 0) > 0 and "task_walk_yards" in am:
+            delta["task_walk_yards_pct"] = round(
+                ((am["task_walk_yards"] - bm["task_walk_yards"]) / bm["task_walk_yards"]) * 100.0, 1
+            )
 
         b_inv = before_invariants.get(gid, [])
         a_inv = after_invariants.get(gid, [])

@@ -163,9 +163,14 @@ def compute_guide_metrics(
     """Compute canonical routing, structure, and progression metrics from Guide IR."""
     prev_map: int | None = None
     prev_pos: tuple[float, float] | None = None
+    task_prev_map: int | None = None
+    task_prev_pos: tuple[float, float] | None = None
 
     walk_yards = 0.0
     max_leg_yards = 0.0
+    task_walk_yards = 0.0
+    intra_step_yards = 0.0
+    max_intra_step_yards = 0.0
     map_transitions = 0
     maps_visited: list[int] = []
 
@@ -219,8 +224,10 @@ def compute_guide_metrics(
             # Teleport to Spirit Healer: reset position without charging walking yards
             if cur_map is not None:
                 prev_map = cur_map
+                task_prev_map = cur_map
             if cur_pos is not None:
                 prev_pos = cur_pos
+                task_prev_pos = cur_pos
         else:
             if cur_map is not None and cur_pos is not None:
                 if prev_map is not None and cur_map != prev_map:
@@ -232,6 +239,30 @@ def compute_guide_metrics(
                         max_leg_yards = leg
                 prev_map = cur_map
                 prev_pos = cur_pos
+
+            # Task-level real in-game walking across core task waypoints (catches hidden intra-step travel)
+            core_wps: list[tuple[int, tuple[float, float]]] = []
+            for t in step.tasks:
+                if _is_conditional_attachment(t, step):
+                    continue
+                twp = t.waypoint or step.waypoint
+                if twp and isinstance(twp.get("mapId"), int) and "x" in twp and "y" in twp:
+                    core_wps.append((int(twp["mapId"]), (float(twp["x"]), float(twp["y"]))))
+            if not core_wps and cur_map is not None and cur_pos is not None:
+                core_wps.append((cur_map, cur_pos))
+
+            step_intra = 0.0
+            for k, (tm, tp) in enumerate(core_wps):
+                if task_prev_map == tm and task_prev_pos is not None:
+                    d_t = yard_distance(task_prev_pos, tp, tm)
+                    task_walk_yards += d_t
+                    if k > 0:
+                        step_intra += d_t
+                task_prev_map = tm
+                task_prev_pos = tp
+            intra_step_yards += step_intra
+            if step_intra > max_intra_step_yards:
+                max_intra_step_yards = step_intra
 
         step_overflow = False
         for t in step.tasks:
@@ -296,6 +327,9 @@ def compute_guide_metrics(
         "train_tasks": train_tasks,
         "walk_yards": round(walk_yards, 1),
         "max_leg_yards": round(max_leg_yards, 1),
+        "task_walk_yards": round(task_walk_yards, 1),
+        "intra_step_yards": round(intra_step_yards, 1),
+        "max_intra_step_yards": round(max_intra_step_yards, 1),
         "map_transitions": map_transitions,
         "maps": maps_visited,
         "peak_active_quests": peak_active_core,

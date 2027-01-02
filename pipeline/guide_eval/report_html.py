@@ -376,8 +376,10 @@ def render_compare_html(
         <th class="num">Hubs</th>
         <th class="num">Merged</th>
         <th class="num">Quests</th>
-        <th class="num">Walk (yds)</th>
-        <th class="num">Walk Δ</th>
+        <th class="num">Task Walk (yds)</th>
+        <th class="num">Task Walk Δ</th>
+        <th class="num">Step Walk Δ</th>
+        <th class="num">Max Intra</th>
         <th class="num">Peak Log</th>
         <th class="num">Sim Lvl</th>
         <th class="num">Invariants</th>
@@ -428,12 +430,16 @@ function renderHeader() {{
   const aYds = guides.reduce((acc, g) => acc + (g.metrics_after.walk_yards || 0), 0);
   const dYds = aYds - bYds;
   const pct = bYds > 0 ? (dYds / bYds * 100) : 0;
+  const bTYds = guides.reduce((acc, g) => acc + (g.metrics_before.task_walk_yards ?? g.metrics_before.walk_yards ?? 0), 0);
+  const aTYds = guides.reduce((acc, g) => acc + (g.metrics_after.task_walk_yards ?? g.metrics_after.walk_yards ?? 0), 0);
+  const dTYds = aTYds - bTYds;
+  const tPct = bTYds > 0 ? (dTYds / bTYds * 100) : 0;
 
   document.getElementById("summary-cards").innerHTML = `
     <div class="card"><div class="label">Guides Compared</div><div class="value">${{s.total_compared || 0}}</div></div>
     <div class="card"><div class="label">Changed</div><div class="value">${{s.changed_guides || 0}}</div></div>
-    <div class="card"><div class="label">Added / Removed</div><div class="value">+${{s.added_guides || 0}} / -${{s.removed_guides || 0}}</div></div>
-    <div class="card"><div class="label">Total Walk Δ</div><div class="value">${{Math.abs(dYds) < 0.5 ? "0 yds" : fmtDelta(Math.round(dYds), true, " yds")}} <span style="font-size:13px">${{Math.abs(dYds) >= 0.5 ? "(" + (pct > 0 ? "+" : "") + pct.toFixed(1) + "%)" : ""}}</span></div></div>
+    <div class="card"><div class="label">Total Task Walk Δ</div><div class="value">${{Math.abs(dTYds) < 0.5 ? "0 yds" : fmtDelta(Math.round(dTYds), true, " yds")}} <span style="font-size:13px">${{Math.abs(dTYds) >= 0.5 ? "(" + (tPct > 0 ? "+" : "") + tPct.toFixed(1) + "%)" : ""}}</span></div></div>
+    <div class="card"><div class="label">Step-Centroid Δ</div><div class="value">${{Math.abs(dYds) < 0.5 ? "0 yds" : fmtDelta(Math.round(dYds), true, " yds")}} <span style="font-size:13px">${{Math.abs(dYds) >= 0.5 ? "(" + (pct > 0 ? "+" : "") + pct.toFixed(1) + "%)" : ""}}</span></div></div>
     <div class="card"><div class="label">New Inv Errors</div><div class="value ${{s.new_invariant_errors ? "bad" : "good"}}">${{s.new_invariant_errors || 0}}</div></div>
   `;
 
@@ -486,6 +492,13 @@ function renderOverview() {{
     const walkPct = d.walk_yards_pct !== undefined && Math.abs(d.walk_yards || 0) >= 0.5
       ? ` (${{d.walk_yards_pct > 0 ? "+" : ""}}${{d.walk_yards_pct.toFixed(1)}}%)`
       : "";
+    const tWalkA = am.task_walk_yards ?? am.walk_yards ?? 0;
+    const tWalkD = d.task_walk_yards ?? (tWalkA - (g.metrics_before.task_walk_yards ?? g.metrics_before.walk_yards ?? 0));
+    const tWalkPct = d.task_walk_yards_pct !== undefined && Math.abs(tWalkD) >= 0.5
+      ? ` (${{d.task_walk_yards_pct > 0 ? "+" : ""}}${{d.task_walk_yards_pct.toFixed(1)}}%)`
+      : "";
+    const maxIntraA = am.max_intra_step_yards ?? 0;
+    const maxIntraD = d.max_intra_step_yards ?? (maxIntraA - (g.metrics_before.max_intra_step_yards ?? 0));
     const invTxt = `${{g.invariants_after_count}}${{(g.invariants_added.length || g.invariants_resolved.length) ? ` (+${{g.invariants_added.length}}/-${{g.invariants_resolved.length}})` : ""}}`;
 
     rows.push(`
@@ -495,8 +508,10 @@ function renderOverview() {{
         <td class="num">${{am.hub_steps}} ${{d.hub_steps ? fmtDelta(d.hub_steps, true) : ""}}</td>
         <td class="num">${{am.merged_camp_steps}} ${{d.merged_camp_steps ? fmtDelta(d.merged_camp_steps, false) : ""}}</td>
         <td class="num">${{am.quests_turned_in}} ${{d.quests_turned_in ? fmtDelta(d.quests_turned_in, false) : ""}}</td>
-        <td class="num">${{Math.round(am.walk_yards || 0)}}</td>
+        <td class="num">${{Math.round(tWalkA)}}</td>
+        <td class="num">${{Math.abs(tWalkD) >= 0.5 ? fmtDelta(Math.round(tWalkD), true) + tWalkPct : '<span class="muted">0</span>'}}</td>
         <td class="num">${{Math.abs(d.walk_yards || 0) >= 0.5 ? fmtDelta(Math.round(d.walk_yards), true) + walkPct : '<span class="muted">0</span>'}}</td>
+        <td class="num">${{Math.round(maxIntraA)}} ${{Math.abs(maxIntraD) >= 1 ? fmtDelta(Math.round(maxIntraD), true) : ""}}</td>
         <td class="num">${{am.peak_active_quests}} ${{d.peak_active_quests ? fmtDelta(d.peak_active_quests, true) : ""}}</td>
         <td class="num">${{am.final_sim_level}} ${{d.final_sim_level ? fmtDelta(d.final_sim_level, false) : ""}}</td>
         <td class="num">${{invTxt}}</td>
@@ -504,7 +519,7 @@ function renderOverview() {{
       </tr>
     `);
   }}
-  tbody.innerHTML = rows.join("") || `<tr><td colspan="11" class="muted">No matching guides.</td></tr>`;
+  tbody.innerHTML = rows.join("") || `<tr><td colspan="13" class="muted">No matching guides.</td></tr>`;
 }}
 
 function selectGuide(gid) {{
