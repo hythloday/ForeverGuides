@@ -13,23 +13,25 @@ from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import sqlite3
+import sys
 from typing import Any
 
 from .normalize import NormalizedGuide, NormalizedStep, NormalizedTask
 
-# Classic / Forever 1..60 XP-to-next-level curve (mirrors solver.py)
-XP_TO_LEVEL: dict[int, int] = {
-    1: 400, 2: 900, 3: 1400, 4: 2100, 5: 2800, 6: 3600, 7: 4500, 8: 5400,
-    9: 6500, 10: 7600, 11: 8800, 12: 10100, 13: 11400, 14: 12900, 15: 14400,
-    16: 16000, 17: 17700, 18: 19400, 19: 21300, 20: 23200, 21: 25200,
-    22: 27300, 23: 29400, 24: 31700, 25: 34000, 26: 36400, 27: 38900,
-    28: 41400, 29: 44300, 30: 47400, 31: 50800, 32: 54500, 33: 58600,
-    34: 62800, 35: 67100, 36: 71600, 37: 76100, 38: 80800, 39: 85700,
-    40: 90700, 41: 95800, 42: 101000, 43: 106300, 44: 111800, 45: 117500,
-    46: 123200, 47: 129100, 48: 135100, 49: 141200, 50: 147500, 51: 153900,
-    52: 160400, 53: 167100, 54: 173900, 55: 180800, 56: 187900, 57: 195000,
-    58: 202300, 59: 209800,
-}
+_COMPILE_DIR = str(Path(__file__).resolve().parents[1] / "compile")
+if _COMPILE_DIR not in sys.path:
+    sys.path.insert(0, _COMPILE_DIR)
+
+from xp_sim import (  # noqa: E402
+    ITEM_DROP_KILL_MULT,
+    MAX_CAMP_KILLS_PER_NODE,
+    SINGLE_KILL_BOSS_EST,
+    XP_TO_LEVEL,
+    apply_xp_gain,
+    estimate_mob_level,
+    node_xp_gain,
+    parse_objective_counts,
+)
 
 DEFAULT_MAP_WORLD_SIZE: tuple[float, float] = (2400.0, 1600.0)
 MAP_WORLD_SIZES: dict[int, tuple[float, float]] = {
@@ -96,6 +98,7 @@ class QuestDBContext:
     quest_xp: dict[int, int] = field(default_factory=dict)
     quest_req_level: dict[int, int] = field(default_factory=dict)
     quest_level: dict[int, int] = field(default_factory=dict)
+    quest_camp_kills: dict[int, float] = field(default_factory=dict)
     prereq_single: dict[int, list[int]] = field(default_factory=lambda: defaultdict(list))
     prereq_group: dict[int, list[int]] = field(default_factory=lambda: defaultdict(list))
     db_commit: str = "unknown"
@@ -113,13 +116,40 @@ class QuestDBContext:
                 ctx.db_commit = meta.get("questiedb_commit", "unknown")
             except sqlite3.Error:
                 pass
-            for qid, name, req_lvl, q_lvl, xp in cur.execute(
-                "SELECT id, name, COALESCE(required_level, 1), COALESCE(quest_level, 1), COALESCE(xp, 0) FROM quests"
+            otext_by_q: dict[int, str] = {}
+            for qid, name, req_lvl, q_lvl, xp, otext in cur.execute(
+                "SELECT id, name, COALESCE(required_level, 1), COALESCE(quest_level, 1), COALESCE(xp, 0), COALESCE(objectives_text_json, '') FROM quests"
             ):
                 ctx.quest_names[qid] = name or f"Quest {qid}"
                 ctx.quest_req_level[qid] = int(req_lvl)
                 ctx.quest_level[qid] = int(q_lvl)
                 ctx.quest_xp[qid] = int(xp)
+                otext_by_q[qid] = otext or ""
+            try:
+                npc_dropped = {
+                    r[0] for r in cur.execute("SELECT DISTINCT item_id FROM item_drops WHERE source_type='npc'")
+                }
+                friendly_npcs = {
+                    r[0] for r in cur.execute("SELECT id FROM npcs WHERE friendly_to_faction='Both'")
+                }
+                q_cobjs: dict[int, list[str]] = defaultdict(list)
+                for qid, otype, eid in cur.execute("SELECT quest_id, obj_type, entity_id FROM quest_objectives"):
+                    if otype == "creature" and eid not in friendly_npcs:
+                        q_cobjs[qid].append("creature")
+                    elif otype == "item" and eid in npc_dropped:
+                        q_cobjs[qid].append("item")
+                for qid, cobjs in q_cobjs.items():
+                    nums = parse_objective_counts(otext_by_q.get(qid, ""))
+                    if nums:
+                        total = 0.0
+                        for idx, otype in enumerate(cobjs):
+                            cnt = nums[idx] if idx < len(nums) else nums[-1]
+                            total += cnt * (ITEM_DROP_KILL_MULT if otype == "item" else 1.0)
+                        ctx.quest_camp_kills[qid] = min(total, MAX_CAMP_KILLS_PER_NODE)
+                    else:
+                        ctx.quest_camp_kills[qid] = min(SINGLE_KILL_BOSS_EST * len(cobjs), MAX_CAMP_KILLS_PER_NODE)
+            except sqlite3.Error:
+                pass
             for qid, ptype, tid in cur.execute(
                 "SELECT quest_id, prereq_type, target_quest_id FROM quest_prereqs"
             ):
@@ -199,6 +229,7 @@ def compute_guide_metrics(
     sim_level = norm.min_level
     sim_xp = 0
     turned_in_for_xp: set[int] = set()
+    camp_credited_for_xp: set[int] = set()
 
     for step in norm.steps:
         if step.kind == "hub":
@@ -286,6 +317,17 @@ def compute_guide_metrics(
                         active_core.add(qid)
                 elif t.type == "complete":
                     completed_qids.add(qid)
+                    if db is not None and not is_cond and qid not in camp_credited_for_xp:
+                        camp_credited_for_xp.add(qid)
+                        ck = db.quest_camp_kills.get(qid, 0.0)
+                        if ck > 0.0:
+                            qlvl = db.quest_level.get(qid, sim_level)
+                            gained = node_xp_gain(
+                                sim_level,
+                                camp_kills=ck,
+                                camp_mob_level=estimate_mob_level(qlvl),
+                            )
+                            sim_level, sim_xp = apply_xp_gain(sim_level, sim_xp, gained)
                 elif t.type == "turnin":
                     turned_in_qids.add(qid)
                     active_all.discard(qid)
@@ -294,10 +336,8 @@ def compute_guide_metrics(
                         turned_in_for_xp.add(qid)
                         qxp = db.quest_xp.get(qid, 0)
                         if qxp > 0:
-                            sim_xp += int(qxp * 1.35)
-                            while sim_level < 60 and sim_xp >= XP_TO_LEVEL.get(sim_level, 999999):
-                                sim_xp -= XP_TO_LEVEL[sim_level]
-                                sim_level += 1
+                            gained = node_xp_gain(sim_level, turnin_xp=qxp)
+                            sim_level, sim_xp = apply_xp_gain(sim_level, sim_xp, gained)
 
             if len(active_core) > peak_active_core:
                 peak_active_core = len(active_core)

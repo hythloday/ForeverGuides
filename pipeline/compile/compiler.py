@@ -41,23 +41,10 @@ from lower import (
 )
 from solver import solve_zone_sop
 from timed_quests import resolve_quest_timing
+from xp_sim import XP_TO_LEVEL, apply_xp_gain, node_xp_gain
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DB = REPO_ROOT / "build" / "forever.sqlite"
-
-# Classic / Forever 1..60 XP-to-next-level curve (1-indexed by level)
-XP_TO_LEVEL = {
-    1: 400, 2: 900, 3: 1400, 4: 2100, 5: 2800, 6: 3600, 7: 4500, 8: 5400,
-    9: 6500, 10: 7600, 11: 8800, 12: 10100, 13: 11400, 14: 12900, 15: 14400,
-    16: 16000, 17: 17700, 18: 19400, 19: 21300, 20: 23200, 21: 25200,
-    22: 27300, 23: 29400, 24: 31700, 25: 34000, 26: 36400, 27: 38900,
-    28: 41400, 29: 44300, 30: 47400, 31: 50800, 32: 54500, 33: 58600,
-    34: 62800, 35: 67100, 36: 71600, 37: 76100, 38: 80800, 39: 85700,
-    40: 90700, 41: 95800, 42: 101000, 43: 106300, 44: 111800, 45: 117500,
-    46: 123200, 47: 129100, 48: 135100, 49: 141200, 50: 147500, 51: 153900,
-    52: 160400, 53: 167100, 54: 173900, 55: 180800, 56: 187900, 57: 195000,
-    58: 202300, 59: 209800,
-}
 
 RACE_BIT_TO_NAME = {
     1: "Human",
@@ -197,6 +184,7 @@ class QuestInfo:
     quest_flags: int = 0
     time_limit_sec: int | None = None
     stay_alive: bool = False
+    objectives_text: str = ""
 
 
 def dist(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -571,6 +559,7 @@ def load_zone_quests(
             quest_flags=q_flags or 0,
             time_limit_sec=time_limit_sec,
             stay_alive=stay_alive,
+            objectives_text=obj_text_json or "",
         )
 
         # Resolve starter on this map (prefer NPC/object, then item-drop starter)
@@ -1389,6 +1378,7 @@ def load_cross_map_quests(
             quest_flags=q_flags or 0,
             time_limit_sec=time_limit_sec,
             stay_alive=stay_alive,
+            objectives_text=obj_text_json or "",
         )
 
         # Resolve starter on any map in map_ids (prefer q_ui_map_id)
@@ -3473,11 +3463,8 @@ def compile_zone_guide(
 
     def add_xp(amount: int) -> None:
         nonlocal sim_level, sim_xp
-        # Include ~35% bonus for mob kills along the way
-        sim_xp += int(amount * 1.35)
-        while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
-            sim_xp -= XP_TO_LEVEL[sim_level]
-            sim_level += 1
+        gained = node_xp_gain(sim_level, turnin_xp=amount)
+        sim_level, sim_xp = apply_xp_gain(sim_level, sim_xp, gained)
 
     def next_step_id() -> str:
         nonlocal step_num

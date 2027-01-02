@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from hubs import HubOverride, get_hub_overrides, hub_matches_point
+from xp_sim import estimate_camp_kills, estimate_item_accept_kills, estimate_mob_level
 
 EventKind = Literal[
     "accept", "item_accept", "camp", "talk", "vendor", "turnin", "helper_item", "helper_turnin"
@@ -174,6 +175,8 @@ class EventNode:
     stay_alive: bool = False
     helper_quest: Any | None = None
     helper_item: dict[str, Any] | None = None
+    camp_kills: float = 0.0
+    camp_mob_level: int = 0
 
 
 @dataclass
@@ -575,6 +578,9 @@ def build_quest_graph(
 
         # 1. Accept event
         if q.starter_type == "item":
+            ia_kills = estimate_item_accept_kills(
+                getattr(q, "starter_drop_rate", None), bool(q.starter_npcs)
+            )
             raw_events.append({
                 "kind": "item_accept",
                 "quest_id": qid,
@@ -588,6 +594,8 @@ def build_quest_graph(
                 "camp_npcs": frozenset(q.starter_npcs),
                 "camp_objs": frozenset(),
                 "vendor_item": None,
+                "camp_kills": ia_kills,
+                "camp_mob_level": estimate_mob_level(q.quest_level) if ia_kills > 0.0 else 0,
             })
         else:
             hub_point_indices.append(len(raw_events))
@@ -613,9 +621,19 @@ def build_quest_graph(
         # so the solver can route each one alongside nearby steps.
         if q.camp_centroid and not q.is_auto_complete:
             obj_groups = split_quest_objectives(q, camp_merge_dist)
+            q_obj_text = getattr(q, "objectives_text", "")
+            q_mob_lvl = estimate_mob_level(q.quest_level)
+            total_combat_objs = sum(
+                1 for o in q.objectives
+                if getattr(o, "target_npcs", None) and not getattr(o, "is_pure_talk", False)
+            )
             if len(obj_groups) <= 1:
                 extra_objs = max(0, len(q.objectives) - 1)
                 grp_objs = obj_groups[0][1] if obj_groups else list(q.objectives)
+                pure_talk = is_pure_talk_camp(grp_objs)
+                c_kills = estimate_camp_kills(
+                    grp_objs, q_obj_text, is_pure_talk=pure_talk
+                )
                 raw_events.append({
                     "kind": "camp",
                     "quest_id": qid,
@@ -631,7 +649,9 @@ def build_quest_graph(
                     "vendor_item": None,
                     "obj_indices": None,
                     "multi_point_object": is_multi_point_object_camp(grp_objs),
-                    "is_pure_talk": is_pure_talk_camp(grp_objs),
+                    "is_pure_talk": pure_talk,
+                    "camp_kills": c_kills,
+                    "camp_mob_level": q_mob_lvl if c_kills > 0.0 else 0,
                 })
             else:
                 total_objs = max(1, len(q.objectives))
@@ -649,6 +669,13 @@ def build_quest_graph(
                         g_npcs.update(o.target_npcs)
                         g_objs.update(o.target_objects)
                     g_work = max(20.0, WORK_TIME_CAMP_BASE * len(grp) / total_objs) + max(0, len(grp) - 1) * WORK_TIME_CAMP_PER_EXTRA_OBJ
+                    pure_talk = is_pure_talk_camp(grp)
+                    c_kills = estimate_camp_kills(
+                        grp,
+                        q_obj_text,
+                        is_pure_talk=pure_talk,
+                        total_quest_combat_objs=total_combat_objs,
+                    )
                     raw_events.append({
                         "kind": "camp",
                         "quest_id": qid,
@@ -664,7 +691,9 @@ def build_quest_graph(
                         "vendor_item": None,
                         "obj_indices": obj_indices,
                         "multi_point_object": is_multi_point_object_camp(grp),
-                        "is_pure_talk": is_pure_talk_camp(grp),
+                        "is_pure_talk": pure_talk,
+                        "camp_kills": c_kills,
+                        "camp_mob_level": q_mob_lvl if c_kills > 0.0 else 0,
                     })
 
         # 3. Vendor purchase events (if any)
@@ -836,6 +865,8 @@ def build_quest_graph(
             stay_alive=bool(getattr(q_ref, "stay_alive", False)),
             helper_quest=hq,
             helper_item=ev.get("helper_item"),
+            camp_kills=ev.get("camp_kills", 0.0),
+            camp_mob_level=ev.get("camp_mob_level", 0),
         )
         nodes.append(node)
         if ev["kind"] == "vendor":
@@ -1172,6 +1203,9 @@ def build_multi_zone_graph(
             f_mid = getattr(q, "finisher_map_id", None) or mid
 
             if q.starter_type == "item":
+                ia_kills = estimate_item_accept_kills(
+                    getattr(q, "starter_drop_rate", None), bool(q.starter_npcs)
+                )
                 raw_events.append({
                     "kind": "item_accept",
                     "quest_id": qid,
@@ -1186,6 +1220,8 @@ def build_multi_zone_graph(
                     "camp_npcs": frozenset(q.starter_npcs),
                     "camp_objs": frozenset(),
                     "vendor_item": None,
+                    "camp_kills": ia_kills,
+                    "camp_mob_level": estimate_mob_level(q.quest_level) if ia_kills > 0.0 else 0,
                 })
             else:
                 hub_points_by_map[s_mid].append(
@@ -1209,6 +1245,12 @@ def build_multi_zone_graph(
 
             if q.camp_centroid and not q.is_auto_complete:
                 obj_groups = split_quest_objectives(q, camp_merge_dist)
+                q_obj_text = getattr(q, "objectives_text", "")
+                q_mob_lvl = estimate_mob_level(q.quest_level)
+                total_combat_objs = sum(
+                    1 for o in q.objectives
+                    if getattr(o, "target_npcs", None) and not getattr(o, "is_pure_talk", False)
+                )
                 if len(obj_groups) <= 1:
                     extra_objs = max(0, len(q.objectives) - 1)
                     grp_objs = obj_groups[0][1] if obj_groups else list(q.objectives)
@@ -1217,6 +1259,10 @@ def build_multi_zone_graph(
                         if obj_groups and obj_groups[0][1]
                         else None
                     ) or s_mid
+                    pure_talk = is_pure_talk_camp(grp_objs)
+                    c_kills = estimate_camp_kills(
+                        grp_objs, q_obj_text, is_pure_talk=pure_talk
+                    )
                     raw_events.append({
                         "kind": "camp",
                         "quest_id": qid,
@@ -1233,7 +1279,9 @@ def build_multi_zone_graph(
                         "vendor_item": None,
                         "obj_indices": None,
                         "multi_point_object": is_multi_point_object_camp(grp_objs),
-                        "is_pure_talk": is_pure_talk_camp(grp_objs),
+                        "is_pure_talk": pure_talk,
+                        "camp_kills": c_kills,
+                        "camp_mob_level": q_mob_lvl if c_kills > 0.0 else 0,
                     })
                 else:
                     total_objs = max(1, len(q.objectives))
@@ -1255,6 +1303,13 @@ def build_multi_zone_graph(
                             max(20.0, WORK_TIME_CAMP_BASE * len(grp) / total_objs)
                             + max(0, len(grp) - 1) * WORK_TIME_CAMP_PER_EXTRA_OBJ
                         )
+                        pure_talk = is_pure_talk_camp(grp)
+                        c_kills = estimate_camp_kills(
+                            grp,
+                            q_obj_text,
+                            is_pure_talk=pure_talk,
+                            total_quest_combat_objs=total_combat_objs,
+                        )
                         raw_events.append({
                             "kind": "camp",
                             "quest_id": qid,
@@ -1271,7 +1326,9 @@ def build_multi_zone_graph(
                             "vendor_item": None,
                             "obj_indices": obj_indices,
                             "multi_point_object": is_multi_point_object_camp(grp),
-                            "is_pure_talk": is_pure_talk_camp(grp),
+                            "is_pure_talk": pure_talk,
+                            "camp_kills": c_kills,
+                            "camp_mob_level": q_mob_lvl if c_kills > 0.0 else 0,
                         })
 
             for vi in q.vendor_items:
@@ -1466,6 +1523,8 @@ def build_multi_zone_graph(
             stay_alive=bool(getattr(q_ref, "stay_alive", False)),
             helper_quest=hq,
             helper_item=ev.get("helper_item"),
+            camp_kills=ev.get("camp_kills", 0.0),
+            camp_mob_level=ev.get("camp_mob_level", 0),
         )
         nodes.append(node)
         if ev["kind"] == "vendor":

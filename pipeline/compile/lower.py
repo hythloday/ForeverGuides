@@ -17,8 +17,9 @@ from graph import (
     QuestGraph,
 )
 from hubs import hub_matches_point
-from solver import XP_TO_LEVEL, partition_logical_stops
+from solver import partition_logical_stops
 from timed_quests import format_duration
+from xp_sim import XP_TO_LEVEL, apply_xp_gain, node_xp_gain
 
 
 def is_optional_item_accept(q: Any) -> bool:
@@ -236,12 +237,17 @@ def lower_tour_to_guide(
         step_num += 1
         return f"s{step_num:03d}"
 
-    def add_xp(amount: int) -> None:
+    def add_node_xp(nd: Any, shares_merged_npcs: bool = False) -> None:
         nonlocal sim_level, sim_xp
-        sim_xp += int(amount * 1.35)
-        while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
-            sim_xp -= XP_TO_LEVEL[sim_level]
-            sim_level += 1
+        gained = node_xp_gain(
+            sim_level,
+            turnin_xp=nd.xp,
+            camp_kills=getattr(nd, "camp_kills", 0.0),
+            camp_mob_level=getattr(nd, "camp_mob_level", 0),
+            shares_merged_npcs=shares_merged_npcs,
+        )
+        if gained > 0:
+            sim_level, sim_xp = apply_xp_gain(sim_level, sim_xp, gained)
 
     # Optional AH / Crafting shopping list at start of guide
     if allow_ah:
@@ -377,7 +383,7 @@ def lower_tour_to_guide(
                     tasks.append(t)
                     hub_pts.append(q.finisher_pos)
                     completed_qids.add(q.id)
-                    add_xp(q.xp)
+                    add_node_xp(nd)
 
                 elif nd.kind == "accept":
                     t = {
@@ -586,8 +592,13 @@ def lower_tour_to_guide(
             # --- Camp / Item-Accept / Helper Step (single or merged) ---
             comp: list[tuple[Any, bool, tuple[int, ...] | None]] = []
             helper_nodes: list[Any] = []
+            seen_camp_npcs: set[int] = set()
             for u in slice_idxs:
                 nd = nodes[u]
+                shares_npcs = bool(nd.camp_npcs and (nd.camp_npcs & seen_camp_npcs))
+                add_node_xp(nd, shares_merged_npcs=shares_npcs)
+                if nd.camp_npcs:
+                    seen_camp_npcs.update(nd.camp_npcs)
                 if nd.kind in ("helper_item", "helper_turnin"):
                     helper_nodes.append(nd)
                 else:

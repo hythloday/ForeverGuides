@@ -3016,5 +3016,118 @@ class PrimaryClusterTest(unittest.TestCase):
             self.assertLessEqual(compiler.dist((sx, sy), centroid), 0.06)
 
 
+class XpSimTest(unittest.TestCase):
+    def test_mob_kill_xp_classic_curve_and_grey_decay(self) -> None:
+        import xp_sim
+
+        # Equal level: 45 + 5 * L
+        self.assertEqual(xp_sim.mob_kill_xp(1, 1), 50)
+        self.assertEqual(xp_sim.mob_kill_xp(10, 10), 95)
+        self.assertEqual(xp_sim.mob_kill_xp(11, 11), 100)
+
+        # Green decay at L11 (ZD=7): L9 mob (-2) -> int(100 * 5/7) = 71; L4 mob (-7) -> 0 (grey)
+        self.assertEqual(xp_sim.mob_kill_xp(11, 9), 71)
+        self.assertEqual(xp_sim.mob_kill_xp(11, 8), 57)
+        self.assertEqual(xp_sim.mob_kill_xp(11, 4), 0)
+
+        # Higher-level bonus capped at +4 levels (+20%)
+        self.assertEqual(xp_sim.mob_kill_xp(10, 12), int(95 * 1.10))
+        self.assertEqual(xp_sim.mob_kill_xp(10, 16), int(95 * 1.20))
+
+    def test_estimate_camp_kills_and_talk_exclusion(self) -> None:
+        import xp_sim
+
+        c_obj = compiler.ObjectiveInfo(
+            quest_id=1, obj_order=1, obj_type="creature", entity_id=100,
+            label="Kill Boars", target_npcs={100},
+        )
+        i_obj = compiler.ObjectiveInfo(
+            quest_id=2, obj_order=1, obj_type="item", entity_id=200,
+            label="Collect Pelts", target_npcs={101},
+        )
+        talk_obj = compiler.ObjectiveInfo(
+            quest_id=3, obj_order=1, obj_type="creature", entity_id=102,
+            label="Speak with Farsen", target_npcs={102}, is_pure_talk=True,
+        )
+        world_obj = compiler.ObjectiveInfo(
+            quest_id=4, obj_order=1, obj_type="object", entity_id=300,
+            label="Loot Crate", target_objects={300},
+        )
+
+        self.assertAlmostEqual(
+            xp_sim.estimate_camp_kills([c_obj], '["Kill 12 Small Crag Boars."]'), 12.0
+        )
+        self.assertAlmostEqual(
+            xp_sim.estimate_camp_kills([i_obj], '["Collect 6 Pristine Leopard Pelts."]'),
+            6.0 * xp_sim.ITEM_DROP_KILL_MULT,
+        )
+        # Named boss without number -> SINGLE_KILL_BOSS_EST
+        self.assertAlmostEqual(
+            xp_sim.estimate_camp_kills([c_obj], '["Slay Frosthowl."]'),
+            xp_sim.SINGLE_KILL_BOSS_EST,
+        )
+        # Pure talk or world-object camp -> 0 kills
+        self.assertEqual(xp_sim.estimate_camp_kills([talk_obj], '["Speak with 1 NPC."]', is_pure_talk=True), 0.0)
+        self.assertEqual(xp_sim.estimate_camp_kills([world_obj], '["Collect 14 firewood."]'), 0.0)
+
+    def test_camp_xp_credited_before_turnin_and_matches_solver_and_lower(self) -> None:
+        import graph as gmod
+        import lower as lmod
+        import solver as smod
+
+        # Two quests at L1 with 12-kill combat camps; camp XP alone should level L1 -> L2+
+        q1 = compiler.QuestInfo(
+            id=9001, name="Wolf Hunt", required_level=1, quest_level=2,
+            required_races=0, required_classes=0, faction="Alliance", xp=80,
+            starter_type="npc", starter_id=1, starter_name="Giver", starter_pos=(0.20, 0.20),
+            finisher_type="npc", finisher_id=1, finisher_name="Giver", finisher_pos=(0.20, 0.20),
+            objectives=[compiler.ObjectiveInfo(
+                quest_id=9001, obj_order=1, obj_type="creature", entity_id=501,
+                label="Kill Wolves", target_npcs={501}, centroid=(0.30, 0.20),
+            )],
+            target_npcs={501}, camp_centroid=(0.30, 0.20),
+            objectives_text='["Kill 12 Wolves."]',
+        )
+        q2 = compiler.QuestInfo(
+            id=9002, name="More Wolves", required_level=1, quest_level=2,
+            required_races=0, required_classes=0, faction="Alliance", xp=80,
+            starter_type="npc", starter_id=1, starter_name="Giver", starter_pos=(0.20, 0.20),
+            finisher_type="npc", finisher_id=1, finisher_name="Giver", finisher_pos=(0.20, 0.20),
+            objectives=[compiler.ObjectiveInfo(
+                quest_id=9002, obj_order=1, obj_type="creature", entity_id=501,
+                label="Kill Wolves", target_npcs={501}, centroid=(0.30, 0.20),
+            )],
+            target_npcs={501}, camp_centroid=(0.30, 0.20),
+            objectives_text='["Kill 12 Wolves."]',
+        )
+        qg = gmod.build_quest_graph({9001: q1, 9002: q2}, 1426)
+        tour, metrics = smod.solve_zone_sop(qg, start_level=1)
+        # 12 kills * 50 XP = 600 XP on q1 camp alone -> already > L1 (400 XP)
+        self.assertGreaterEqual(metrics.final_level, 2)
+
+        _, stats = lmod.lower_tour_to_guide(
+            graph=qg,
+            tour=tour,
+            map_id=1426,
+            faction="Alliance",
+            race="Gnome",
+            min_level=1,
+            max_level=5,
+            guide_id="xp_sim_test",
+            title="XP Sim Test",
+            next_guide=None,
+            meta_rows={},
+            dungeon_pickups=[],
+            class_trainers=[],
+            allow_ah=False,
+            skip_grey=False,
+            hub_merge_dist=compiler.HUB_MERGE_DIST,
+            make_only_if_fn=compiler.make_only_if,
+            max_non_grey_level_fn=compiler.max_non_grey_level,
+            overlap_waypoint_fn=compiler.overlap_waypoint,
+        )
+        self.assertEqual(stats["final_sim_level"], metrics.final_level)
+
+
 if __name__ == "__main__":
     unittest.main()

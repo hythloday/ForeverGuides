@@ -24,20 +24,7 @@ from graph import (
     QuestGraph,
     zone_transit_time,
 )
-
-# Classic / Forever 1..60 XP-to-next-level curve
-XP_TO_LEVEL: dict[int, int] = {
-    1: 400, 2: 900, 3: 1400, 4: 2100, 5: 2800, 6: 3600, 7: 4500, 8: 5400,
-    9: 6500, 10: 7600, 11: 8800, 12: 10100, 13: 11400, 14: 12900, 15: 14400,
-    16: 16000, 17: 17700, 18: 19400, 19: 21300, 20: 23200, 21: 25200,
-    22: 27300, 23: 29400, 24: 31700, 25: 34000, 26: 36400, 27: 38900,
-    28: 41400, 29: 44300, 30: 47400, 31: 50800, 32: 54500, 33: 58600,
-    34: 62800, 35: 67100, 36: 71600, 37: 76100, 38: 80800, 39: 85700,
-    40: 90700, 41: 95800, 42: 101000, 43: 106300, 44: 111800, 45: 117500,
-    46: 123200, 47: 129100, 48: 135100, 49: 141200, 50: 147500, 51: 153900,
-    52: 160400, 53: 167100, 54: 173900, 55: 180800, 56: 187900, 57: 195000,
-    58: 202300, 59: 209800,
-}
+from xp_sim import XP_TO_LEVEL, apply_xp_gain, node_xp_gain
 
 # Cost parameters (all in seconds)
 HUB_VISIT_OVERHEAD_SEC = 10.0     # Fixed overhead per distinct hub stop (encourages batching)
@@ -141,6 +128,7 @@ def evaluate_tour(
     for idx, u in enumerate(tour):
         nd = nodes[u]
         step_travel = 0.0
+        shares_merged_npcs = False
 
         # 1. Travel & grouping (hubs and overlapping camps)
         if nd.hub_id is not None:
@@ -176,6 +164,11 @@ def evaluate_tour(
             cur_hub = None
             # Check if this camp/item_accept overlaps every member of the current camp group (complete-linkage)
             if cur_camp_group and all(u in overlaps[m] for m in cur_camp_group):
+                if nd.camp_npcs:
+                    for m in cur_camp_group:
+                        if nd.camp_npcs & nodes[m].camp_npcs:
+                            shares_merged_npcs = True
+                            break
                 cur_camp_group.append(u)
                 # Overlapping camp: zero extra travel, discounted combat time
                 step_work = nd.work_time * CAMP_OVERLAP_WORK_MULT
@@ -237,11 +230,15 @@ def evaluate_tour(
         if active_quests > QUEST_LOG_CAP:
             log_penalty += (active_quests - QUEST_LOG_CAP) * QUEST_LOG_PENALTY_SEC
 
-        if nd.xp > 0:
-            sim_xp += int(nd.xp * 1.35)
-            while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
-                sim_xp -= XP_TO_LEVEL[sim_level]
-                sim_level += 1
+        gained_xp = node_xp_gain(
+            sim_level,
+            turnin_xp=nd.xp,
+            camp_kills=nd.camp_kills,
+            camp_mob_level=nd.camp_mob_level,
+            shares_merged_npcs=shares_merged_npcs,
+        )
+        if gained_xp > 0:
+            sim_level, sim_xp = apply_xp_gain(sim_level, sim_xp, gained_xp)
 
     if len(cur_camp_group) > 1:
         merged_camp_steps += 1
@@ -317,6 +314,7 @@ def _fast_cost(
         nd = nodes[u]
         nhub = nd.hub_id
         step_travel = 0.0
+        shares_merged_npcs = False
         if nhub is not None:
             if cur_camp_group:
                 cur_camp_group = []
@@ -350,6 +348,11 @@ def _fast_cost(
                         merged = False
                         break
                 if merged:
+                    if nd.camp_npcs:
+                        for m in cur_camp_group:
+                            if nd.camp_npcs & nodes[m].camp_npcs:
+                                shares_merged_npcs = True
+                                break
                     cur_camp_group.append(u)
                     step_work = nd.work_time * CAMP_OVERLAP_WORK_MULT
                     work_sec += step_work
@@ -421,12 +424,15 @@ def _fast_cost(
         if active_quests > QUEST_LOG_CAP:
             penalty += (active_quests - QUEST_LOG_CAP) * QUEST_LOG_PENALTY_SEC
 
-        xp = nd.xp
-        if xp > 0:
-            sim_xp += int(xp * 1.35)
-            while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
-                sim_xp -= XP_TO_LEVEL[sim_level]
-                sim_level += 1
+        gained_xp = node_xp_gain(
+            sim_level,
+            turnin_xp=nd.xp,
+            camp_kills=nd.camp_kills,
+            camp_mob_level=nd.camp_mob_level,
+            shares_merged_npcs=shares_merged_npcs,
+        )
+        if gained_xp > 0:
+            sim_level, sim_xp = apply_xp_gain(sim_level, sim_xp, gained_xp)
 
     return travel_sec + work_sec + hub_visits * HUB_VISIT_OVERHEAD_SEC + penalty
 
@@ -707,22 +713,32 @@ def construct_initial_tour(
                     active_timed_slots.discard(b_slot)
         if has_sa:
             active_stay_alive += sa_delta[best_u]
+        shares_merged_npcs = False
         if nd.hub_id is not None:
             cur_hub = nd.hub_id
             cur_camp_group = []
         else:
             cur_hub = None
             if cur_camp_group and all(best_u in overlaps[m] for m in cur_camp_group):
+                if nd.camp_npcs:
+                    for m in cur_camp_group:
+                        if nd.camp_npcs & nodes[m].camp_npcs:
+                            shares_merged_npcs = True
+                            break
                 cur_camp_group.append(best_u)
             else:
                 cur_camp_group = [best_u]
         prev_idx = best_u
 
-        if nd.xp > 0:
-            sim_xp += int(nd.xp * 1.35)
-            while sim_level in XP_TO_LEVEL and sim_xp >= XP_TO_LEVEL[sim_level]:
-                sim_xp -= XP_TO_LEVEL[sim_level]
-                sim_level += 1
+        gained_xp = node_xp_gain(
+            sim_level,
+            turnin_xp=nd.xp,
+            camp_kills=nd.camp_kills,
+            camp_mob_level=nd.camp_mob_level,
+            shares_merged_npcs=shares_merged_npcs,
+        )
+        if gained_xp > 0:
+            sim_level, sim_xp = apply_xp_gain(sim_level, sim_xp, gained_xp)
 
     return tour
 
