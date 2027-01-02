@@ -2996,5 +2996,25 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
         self.assertEqual(q96099_tasks, [])
 
 
+class PrimaryClusterTest(unittest.TestCase):
+    def test_spots_exclude_distant_outliers(self) -> None:
+        # 16 spawns clustered in Frostmane Hold + 2 distant eastern outliers (NPC 1123)
+        cave_spawns = [
+            (0.2107, 0.5163), (0.2117, 0.5095), (0.2125, 0.5448), (0.2203, 0.5013),
+            (0.2237, 0.5178), (0.2263, 0.5462), (0.2317, 0.5088), (0.2342, 0.5140),
+            (0.2357, 0.5093), (0.2390, 0.5325), (0.2429, 0.5088), (0.2460, 0.5094),
+            (0.2550, 0.5086), (0.2599, 0.5149), (0.2603, 0.5220), (0.2615, 0.5145),
+        ]
+        outliers = [(0.4094, 0.4384), (0.3934, 0.3587)]
+        centroid, spots = compiler.primary_cluster(cave_spawns + outliers)
+        self.assertIsNotNone(centroid)
+        assert centroid is not None
+        self.assertLess(centroid[0], 0.27)
+        self.assertGreater(len(spots), 1)
+        for sx, sy in spots:
+            self.assertNotIn((sx, sy), outliers)
+            self.assertLessEqual(compiler.dist((sx, sy), centroid), 0.06)
+
+
 if __name__ == "__main__":
     unittest.main()

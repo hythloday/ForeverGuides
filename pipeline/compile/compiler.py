@@ -246,9 +246,9 @@ def primary_cluster(points: list[tuple[float, float]], cluster_r: float = 0.06) 
     cx = round(sum(p[0] for p in best_neighbors) / len(best_neighbors), 4)
     cy = round(sum(p[1] for p in best_neighbors) / len(best_neighbors), 4)
 
-    # Pick up to 3 well-separated hotspots (starting with densest centroid)
+    # Pick up to 3 well-separated hotspots within the primary cluster (starting with densest centroid)
     spots: list[tuple[float, float]] = [(cx, cy)]
-    remaining = sorted(uniq, key=lambda p: dist(p, (cx, cy)))
+    remaining = sorted(best_neighbors, key=lambda p: (dist(p, (cx, cy)), p[0], p[1]))
     for p in remaining:
         if len(spots) >= 3:
             break
