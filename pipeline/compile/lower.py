@@ -13,8 +13,8 @@ from graph import (
     DEATH_SKIP_MAX_LEVEL,
     DEATH_SKIP_MIN_SAVINGS_SEC,
     ZONE_NAMES,
-    ZONE_TRANSIT_HUBS,
     QuestGraph,
+    get_zone_exit_waypoint,
 )
 from hubs import hub_matches_point
 from solver import partition_logical_stops
@@ -864,15 +864,16 @@ def lower_multi_zone_tour(
         if i + 1 < len(segments):
             next_mid = segments[i + 1][0]
             next_zone_name = ZONE_NAMES.get(next_mid, f"Zone {next_mid}")
-            tx, ty = ZONE_TRANSIT_HUBS.get(mid, (0.5, 0.5))
+            tx, ty, exit_note = get_zone_exit_waypoint(mid, next_mid)
             trailing_step = {
                 "title": f"Travel to {next_zone_name}",
-                "note": f"Head to the {zone_name} transit hub and travel to {next_zone_name} for the next part.",
+                "note": exit_note,
                 "waypoint": {"mapId": mid, "x": tx, "y": ty, "radius": 40},
                 "tasks": [
                     {
                         "type": "goto",
                         "label": f"Travel to {next_zone_name}",
+                        "destMapId": next_mid,
                         "waypoint": {"mapId": mid, "x": tx, "y": ty, "radius": 40},
                     }
                 ],

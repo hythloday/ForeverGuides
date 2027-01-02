@@ -86,14 +86,20 @@ ZONE_NAMES: dict[int, str] = {
 # Primary flight-master / boat transit hub coordinates per map_id (Alliance/shared defaults).
 # Used to compute walk-to-hub + transit + walk-from-hub travel costs across zones.
 ZONE_TRANSIT_HUBS: dict[int, tuple[float, float]] = {
-    1436: (0.5655, 0.5264),  # Westfall: Thor (Sentinel Hill)
-    1439: (0.3634, 0.4558),  # Darkshore: Caylais Moonfeather / Auberdine Docks
+    1411: (0.4590, 0.1300),  # Durotar: Orgrimmar Gates
+    1412: (0.4050, 0.3150),  # Mulgore: Thunder Bluff Lift
+    1413: (0.5150, 0.3030),  # The Barrens: The Crossroads FP
+    1420: (0.6180, 0.6800),  # Tirisfal Glades: Undercity Entrance
+    1426: (0.5330, 0.3520),  # Dun Morogh: Ironforge Gates
+    1429: (0.4210, 0.6590),  # Elwynn Forest: Goldshire
+    1431: (0.7749, 0.4429),  # Duskwood: Felicia Maline (Darkshire)
     1432: (0.3394, 0.5095),  # Loch Modan: Thorgrum Borrelson (Thelsamar)
     1433: (0.2550, 0.5941),  # Redridge: Ariena Stormfeather (Lakeshire)
-    1431: (0.7749, 0.4429),  # Duskwood: Felicia Maline (Darkshire)
-    1429: (0.4210, 0.6590),  # Elwynn Forest: Goldshire
-    1438: (0.5560, 0.5980),  # Teldrassil: Dolanaar / Rut'theran
+    1436: (0.5655, 0.5264),  # Westfall: Thor (Sentinel Hill)
     1437: (0.0950, 0.5970),  # Wetlands: Menethil Harbor
+    1438: (0.5560, 0.5980),  # Teldrassil: Dolanaar / Rut'theran
+    1439: (0.3634, 0.4558),  # Darkshore: Caylais Moonfeather / Auberdine Docks
+    1440: (0.3440, 0.4800),  # Ashenvale: Astranaar FP
     1453: (0.6630, 0.6210),  # Stormwind City: Dungar Longdrink (Trade District FP)
     1454: (0.4510, 0.6390),  # Orgrimmar: Doras
     1455: (0.5550, 0.4780),  # Ironforge: Gryth Thurden
@@ -101,6 +107,46 @@ ZONE_TRANSIT_HUBS: dict[int, tuple[float, float]] = {
     1457: (0.3040, 0.4140),  # Darnassus: Portal to Rut'theran
     1458: (0.6330, 0.4860),  # Undercity: Michael Garrett
 }
+
+# Directional border/gate/tram exit waypoints for directly connected zones:
+# (from_map_id, to_map_id) -> (x, y, player_note).
+ZONE_EXIT_WAYPOINTS: dict[tuple[int, int], tuple[float, float, str]] = {
+    (1426, 1432): (0.8628, 0.5130, "Head east through South Gate Pass into Loch Modan for the next part."),
+    (1432, 1426): (0.1850, 0.6500, "Head west through South Gate Pass into Dun Morogh for the next part."),
+    (1426, 1455): (0.5330, 0.3520, "Head north through the Ironforge Gates into Ironforge for the next part."),
+    (1455, 1426): (0.1800, 0.8600, "Exit through the Ironforge Gates into Dun Morogh for the next part."),
+    (1429, 1453): (0.3200, 0.4950, "Head through the Stormwind Gates into Stormwind City for the next part."),
+    (1453, 1429): (0.6500, 0.8400, "Exit through the Stormwind Gates into Elwynn Forest for the next part."),
+    (1429, 1436): (0.2150, 0.7850, "Cross the bridge west into Westfall for the next part."),
+    (1436, 1429): (0.6100, 0.1950, "Cross the bridge east into Elwynn Forest for the next part."),
+    (1429, 1431): (0.4250, 0.9000, "Cross the bridge south into Duskwood for the next part."),
+    (1431, 1429): (0.7650, 0.1450, "Cross the bridge north into Elwynn Forest for the next part."),
+    (1431, 1433): (0.9150, 0.4150, "Follow the east road into Redridge Mountains for the next part."),
+    (1433, 1431): (0.0550, 0.7200, "Follow the west road into Duskwood for the next part."),
+    (1453, 1455): (0.6450, 0.0850, "Take the Deeprun Tram from the Dwarven District to Ironforge for the next part."),
+    (1455, 1453): (0.7600, 0.5150, "Take the Deeprun Tram from Tinker Town to Stormwind City for the next part."),
+    (1420, 1458): (0.6180, 0.6800, "Enter the Ruins of Lordaeron into Undercity for the next part."),
+    (1458, 1420): (0.6600, 0.0950, "Exit Undercity into Tirisfal Glades for the next part."),
+    (1411, 1454): (0.4590, 0.1300, "Head north through the gates into Orgrimmar for the next part."),
+    (1454, 1411): (0.4500, 0.9200, "Exit south through the gates into Durotar for the next part."),
+    (1439, 1440): (0.4350, 0.9400, "Follow the road south into Ashenvale for the next part."),
+    (1440, 1439): (0.2900, 0.1350, "Follow the road north into Darkshore for the next part."),
+}
+
+
+def get_zone_exit_waypoint(from_map: int, to_map: int) -> tuple[float, float, str]:
+    """Return (x, y, note) in from_map guiding the player toward to_map."""
+    if (from_map, to_map) in ZONE_EXIT_WAYPOINTS:
+        return ZONE_EXIT_WAYPOINTS[(from_map, to_map)]
+    tx, ty = ZONE_TRANSIT_HUBS.get(from_map, (0.5, 0.5))
+    from_name = ZONE_NAMES.get(from_map, f"Zone {from_map}")
+    to_name = ZONE_NAMES.get(to_map, f"Zone {to_map}")
+    return (
+        tx,
+        ty,
+        f"Head to the {from_name} transit hub and travel to {to_name} for the next part.",
+    )
+
 
 # Symmetric inter-zone transit times in seconds (flight path / tram / boat).
 DEFAULT_ZONE_TRANSIT_SEC = 300.0

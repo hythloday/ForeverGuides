@@ -365,6 +365,14 @@ function ns.EvalTask(guideId, step, taskIdx, task)
     return false, nil, false
 
   elseif t == "goto" then
+    if task.destMapId then
+      local pm = ns.GetPlayerPos()
+      local onTaxi = UnitOnTaxi and UnitOnTaxi("player")
+      if pm == task.destMapId and not onTaxi then
+        return true, nil, false
+      end
+      return false, nil, false
+    end
     local wp = task.waypoint or step.waypoint
     if wp then
       local pm, px, py = ns.GetPlayerPos()

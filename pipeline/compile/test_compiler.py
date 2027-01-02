@@ -3128,6 +3128,60 @@ class XpSimTest(unittest.TestCase):
         )
         self.assertEqual(stats["final_sim_level"], metrics.final_level)
 
+    def test_inter_zone_travel_step_uses_border_waypoint_and_dest_map_id(self) -> None:
+        import graph as gmod
+        import lower as lmod
+
+        # Dun Morogh -> Loch Modan should route via South Gate Pass, never fallback (0.5, 0.5)
+        tx, ty, note = gmod.get_zone_exit_waypoint(1426, 1432)
+        self.assertGreater(tx, 0.80)
+        self.assertIn("South Gate Pass", note)
+        self.assertIn(1426, gmod.ZONE_TRANSIT_HUBS)
+
+        # Lower a minimal 2-zone Dun Morogh (1426) -> Loch Modan (1432) tour
+        q_dm = compiler.QuestInfo(
+            id=9101, name="DM Quest", required_level=1, quest_level=5,
+            required_races=0, required_classes=0, faction="Alliance", xp=200,
+            starter_type="npc", starter_id=10, starter_name="DM NPC", starter_pos=(0.80, 0.50),
+            finisher_type="npc", finisher_id=10, finisher_name="DM NPC", finisher_pos=(0.80, 0.50),
+            objectives=[], starter_map_id=1426, finisher_map_id=1426,
+        )
+        q_lm = compiler.QuestInfo(
+            id=9102, name="LM Quest", required_level=1, quest_level=10,
+            required_races=0, required_classes=0, faction="Alliance", xp=400,
+            starter_type="npc", starter_id=20, starter_name="LM NPC", starter_pos=(0.33, 0.50),
+            finisher_type="npc", finisher_id=20, finisher_name="LM NPC", finisher_pos=(0.33, 0.50),
+            objectives=[], starter_map_id=1432, finisher_map_id=1432,
+        )
+        qg = gmod.build_multi_zone_graph({1426: {9101: q_dm}, 1432: {9102: q_lm}})
+        tour = sorted(range(len(qg.nodes)), key=lambda i: (0 if qg.nodes[i].map_id == 1426 else 1, i))
+        guides = lmod.lower_multi_zone_tour(
+            graph=qg,
+            tour=tour,
+            faction="Alliance",
+            race="Gnome",
+            min_level=1,
+            max_level=15,
+            guide_id_prefix="test_dm_lm",
+            next_guide=None,
+            meta_rows={},
+            dungeon_pickups_by_map={},
+            class_trainers_by_map={},
+            allow_ah=False,
+            skip_grey=False,
+            hub_merge_dist=compiler.HUB_MERGE_DIST,
+            make_only_if_fn=compiler.make_only_if,
+            max_non_grey_level_fn=compiler.max_non_grey_level,
+            overlap_waypoint_fn=compiler.overlap_waypoint,
+        )
+        self.assertEqual(len(guides), 2)
+        dm_guide = guides[0][1]
+        travel_step = dm_guide["steps"][-1]
+        self.assertEqual(travel_step["title"], "Travel to Loch Modan")
+        self.assertGreater(travel_step["waypoint"]["x"], 0.80)
+        self.assertEqual(travel_step["tasks"][0]["type"], "goto")
+        self.assertEqual(travel_step["tasks"][0]["destMapId"], 1432)
+
 
 if __name__ == "__main__":
     unittest.main()

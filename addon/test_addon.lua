@@ -23,7 +23,7 @@ function UnitClass(_) return state.class, state.class end
 function UnitFactionGroup(_) return state.faction end
 function UnitLevel(_) return state.level end
 function UnitXP(_) return state.xp end
-function UnitOnTaxi(_) return false end
+function UnitOnTaxi(_) return state.onTaxi == true end
 function GetBindLocation() return "Northshire" end
 function GetPlayerFacing() return 0 end
 
@@ -2110,6 +2110,61 @@ do
   local endById = ns.GetStepAcceptQuests()
   assert(endById and endById[96393] == true,
     "GetStepAcceptQuests must still include unlocked optional dungeon quest when guide has no remaining steps")
+end
+
+-- 36. Inter-zone goto with destMapId completes only upon entering destMapId (not in source zone or on taxi)
+do
+  local travelGuide = {
+    id = "test_interzone_goto",
+    title = "Interzone Goto Test",
+    faction = "Alliance",
+    steps = {
+      {
+        id = "s001",
+        title = "Travel to Loch Modan",
+        waypoint = { mapId = 1426, x = 0.8628, y = 0.513, radius = 40 },
+        tasks = {
+          {
+            type = "goto",
+            label = "Travel to Loch Modan",
+            destMapId = 1432,
+            waypoint = { mapId = 1426, x = 0.8628, y = 0.513, radius = 40 },
+          },
+        },
+      },
+    },
+  }
+  ns.guides[travelGuide.id] = travelGuide
+  ForeverGuideCharDB.activeGuideId = travelGuide.id
+  ForeverGuideCharDB.manualDone = {}
+  local tStep = travelGuide.steps[1]
+  local tTask = tStep.tasks[1]
+
+  -- Standing directly on the source-zone border waypoint must NOT complete the step
+  state.mapId, state.px, state.py = 1426, 0.8628, 0.513
+  state.onTaxi = false
+  local doneSrc = ns.EvalTask(travelGuide.id, tStep, 1, tTask)
+  assert(doneSrc == false, "Inter-zone goto with destMapId must NOT complete while still in source zone")
+
+  -- Entering destMapId while still on a taxi must NOT complete yet
+  state.mapId, state.px, state.py = 1432, 0.34, 0.51
+  state.onTaxi = true
+  local doneTaxi = ns.EvalTask(travelGuide.id, tStep, 1, tTask)
+  assert(doneTaxi == false, "Inter-zone goto with destMapId must NOT complete while on taxi")
+
+  -- Arriving in destMapId off taxi completes the step
+  state.onTaxi = false
+  local doneDest = ns.EvalTask(travelGuide.id, tStep, 1, tTask)
+  assert(doneDest == true, "Inter-zone goto with destMapId must complete upon entering destMapId")
+
+  -- Verify compiled Dun Morogh guide trailing travel step uses South Gate Pass & destMapId=1432
+  local dmGuide = assert(ns.guides["alliance_gnome_warlock_01_15_p1_dun_morogh"])
+  local dmLast = dmGuide.steps[#dmGuide.steps]
+  assert(dmLast.title == "Travel to Loch Modan", "Expected trailing Travel to Loch Modan step")
+  assert(dmLast.waypoint and dmLast.waypoint.mapId == 1426 and dmLast.waypoint.x > 0.80,
+    "Dun Morogh travel step must target South Gate Pass (x > 0.80), got x=" .. tostring(dmLast.waypoint and dmLast.waypoint.x))
+  assert(dmLast.tasks[1] and dmLast.tasks[1].destMapId == 1432,
+    "Dun Morogh travel task must set destMapId=1432")
 end
 
 print("ALL ADDON ENGINE, AUTO-ACCEPT, DEBUG & COMPILED GUIDE TESTS PASSED (" .. #guideFiles .. " guides verified)")

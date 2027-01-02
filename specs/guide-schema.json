@@ -397,7 +397,12 @@
             },
             {
               "properties": {
-                "type": { "const": "goto" }
+                "type": { "const": "goto" },
+                "destMapId": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "description": "Optional destination uiMapId for inter-zone travel; completes once the player enters this map (and is not on a taxi)."
+                }
               },
               "required": ["type"]
             },

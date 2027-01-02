@@ -271,6 +271,9 @@ function ns.BuildDebugReport()
         hdr = hdr .. " | npc=" .. tostring(task.npcName) .. (task.npcId and (" (" .. tostring(task.npcId) .. ")") or "")
       end
       if task.itemId then hdr = hdr .. " | item=" .. tostring(task.itemId) end
+      if task.destMapId then
+        hdr = hdr .. string.format(" | destMapId=%s (%s)", tostring(task.destMapId), getMapName(task.destMapId))
+      end
       if task.repeatable then hdr = hdr .. " | REPEATABLE" end
       if task.optional then hdr = hdr .. " | OPTIONAL" end
       add(hdr)
