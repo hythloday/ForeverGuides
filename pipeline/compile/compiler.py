@@ -24,6 +24,7 @@ from typing import Any
 
 from effort import (
     combine_effort_labels,
+    format_npc_objective_label,
     make_item_accept_effort_label,
     make_objective_effort_label,
 )
@@ -640,7 +641,7 @@ def load_zone_quests(
                 )
                 if not label:
                     verb = "Talk to" if friendly_npc else "Kill"
-                    label = f"{verb} {npc_names.get(eid, f'NPC {eid}')}"
+                    label = format_npc_objective_label(verb, npc_names.get(eid), qi.name)
             elif otype == "object":
                 tobjs.add(eid)
                 pts.extend(obj_spawns.get(eid, []))
@@ -718,7 +719,7 @@ def load_zone_quests(
                     friendly_npc = True
                 if not label:
                     verb = "Talk to" if friendly_npc else "Kill"
-                    label = f"{verb} {npc_names.get(eid, qi.name)}"
+                    label = format_npc_objective_label(verb, npc_names.get(eid), qi.name)
             else:
                 continue
 
@@ -1531,7 +1532,7 @@ def load_cross_map_quests(
                 )
                 if not label:
                     verb = "Talk to" if friendly_npc else "Kill"
-                    label = f"{verb} {npc_names.get(eid, f'NPC {eid}')}"
+                    label = format_npc_objective_label(verb, npc_names.get(eid), qi.name)
             elif otype == "object" and not label:
                 label = f"Interact with {obj_names.get(eid, f'Object {eid}')}"
             elif otype == "item":
@@ -1587,7 +1588,7 @@ def load_cross_map_quests(
                     friendly_npc = True
                 if not label:
                     verb = "Talk to" if friendly_npc else "Kill"
-                    label = f"{verb} {npc_names.get(eid, qi.name)}"
+                    label = format_npc_objective_label(verb, npc_names.get(eid), qi.name)
             elif otype not in ("creature", "object", "item", "killcredit"):
                 continue
 
@@ -2328,7 +2329,7 @@ def load_foreign_zone_objectives(
                 )
                 if not label:
                     verb = "Talk to" if friendly_npc else "Kill"
-                    label = f"{verb} {npc_names.get(eid, f'NPC {eid}')}"
+                    label = format_npc_objective_label(verb, npc_names.get(eid), qname or f"Quest {qid}")
             elif otype == "object":
                 all_maps.update(obj_all_maps.get(eid, ()))
                 if obj_spawns.get(eid):
@@ -2379,7 +2380,7 @@ def load_foreign_zone_objectives(
                     friendly_npc = True
                 if not label:
                     verb = "Talk to" if friendly_npc else "Kill"
-                    label = f"{verb} {npc_names.get(eid, qname or f'Quest {qid}')}"
+                    label = format_npc_objective_label(verb, npc_names.get(eid), qname or f"Quest {qid}")
             else:
                 continue
 

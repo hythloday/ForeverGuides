@@ -844,6 +844,54 @@ class TestSaldeanToGryanFixture(unittest.TestCase):
             effort.combine_effort_labels(["Kill Murloc", "Kill Murloc Streamrunner"]),
             "Kill Murlocs",
         )
+        # Shared two-word families must pluralize the head noun, never the leading modifier
+        # (e.g. "Tunnel Rat ..." -> "Kill Tunnel Rats", not "Kill Tunnels").
+        self.assertEqual(
+            effort.summarize_npcs(
+                ["Tunnel Rat Vermin", "Tunnel Rat Scout", "Tunnel Rat Geomancer", "Tunnel Rat Digger"],
+                hint="Tunnel Rat Ear",
+            ),
+            "Kill Tunnel Rats",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Loch Crocolisk", "Large Loch Crocolisk"]),
+            "Kill Loch Crocolisks",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Splinter Fist Warrior", "Splinter Fist Taskmaster"]),
+            "Kill Splinter Fist Ogres",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Tarnished Drudge", "Tarnished Zealot"]),
+            "Kill Tarnished",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Rockjaw Trogg", "Burly Rockjaw Trogg"]),
+            "Kill Rockjaw Troggs",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Stonesplinter Trogg", "Stonesplinter Scout"]),
+            "Kill Stonesplinter Troggs",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["Nightbane Dark Runner", "Nightbane Worgen"]),
+            "Kill Nightbane Worgen",
+        )
+        # Internal DNT / kill-credit dummy NPCs must never leak into labels
+        self.assertTrue(effort.is_internal_npc_name("DNT KILL CREDIT"))
+        self.assertFalse(effort.is_internal_npc_name("Lost Stalker"))
+        self.assertEqual(
+            effort.format_npc_objective_label("Kill", "DNT KILL CREDIT", "The Turncoat"),
+            "Complete [The Turncoat]",
+        )
+        self.assertEqual(
+            effort.summarize_npcs(["DNT KILL CREDIT", "Dead Cultist"]),
+            "Kill Dead Cultist",
+        )
+        self.assertEqual(
+            effort.combine_effort_labels(["Complete [The Turncoat]", "Kill Dead Cultist"]),
+            "Kill Dead Cultist",
+        )
 
     def test_optional_item_chain_guards_followup_tasks(self) -> None:
         """Follow-up quests chained off an optional item-drop quest must gate turnin/complete on questsActive."""

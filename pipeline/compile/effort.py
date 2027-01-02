@@ -28,6 +28,10 @@ MULTI_WORD_FAMILIES: tuple[tuple[str, str], ...] = (
     ("vile fin", "Vile Fin Murlocs"),
     ("night web", "Night Web Spiders"),
     ("rot hide", "Rot Hide Gnolls"),
+    ("splinter fist", "Splinter Fist Ogres"),
+    ("stonesplinter", "Stonesplinter Troggs"),
+    ("rockjaw", "Rockjaw Troggs"),
+    ("nightbane", "Nightbane Worgen"),
     ("scarlet", "Scarlet Crusade"),
     ("shadowvale", "Shadowvale Undead"),
 )
@@ -48,6 +52,7 @@ SPECIAL_PLURALS: dict[str, str] = {
     "gnoll": "Gnolls",
     "spider": "Spiders",
     "boar": "Boars",
+    "bear": "Bears",
     "ghoul": "Ghouls",
     "zombie": "Zombies",
     "vulture": "Vultures",
@@ -70,6 +75,25 @@ SPECIAL_PLURALS: dict[str, str] = {
     "bandit": "Bandits",
     "crawler": "Crawlers",
     "agamand": "Agamand Undead",
+    "crocolisk": "Crocolisks",
+    "trogg": "Troggs",
+    "ogre": "Ogres",
+    "worgen": "Worgen",
+    "tarnished": "Tarnished",
+    "rat": "Rats",
+    "wendigo": "Wendigos",
+    "leopard": "Leopards",
+    "yeti": "Yetis",
+    "troll": "Trolls",
+    "orc": "Orcs",
+    "naga": "Naga",
+    "quilboar": "Quilboar",
+    "satyr": "Satyrs",
+    "elemental": "Elementals",
+    "dragonkin": "Dragonkin",
+    "basilisk": "Basilisks",
+    "hyena": "Hyenas",
+    "kodo": "Kodos",
 }
 
 USE_OBJECT_SUFFIXES = (
@@ -77,6 +101,23 @@ USE_OBJECT_SUFFIXES = (
     "console", "brazier", "monument", "statue", "pedestal", "obelisk",
     "ley line", "formation",
 )
+
+_INTERNAL_NPC_RE = re.compile(
+    r"(?:\bDNT\b|\bDND\b|\bKILL\s+CREDIT\b|\bBUNNY\b|<INTERNAL>|\[DND\]|\[DNT\])",
+    re.IGNORECASE,
+)
+
+
+def is_internal_npc_name(name: str | None) -> bool:
+    """Return True for invisible server trigger / kill-credit bunny NPC names."""
+    return bool(name and _INTERNAL_NPC_RE.search(name))
+
+
+def format_npc_objective_label(verb: str, npc_name: str | None, fallback_quest_name: str) -> str:
+    """Build a creature/killcredit objective label, avoiding internal DNT/kill-credit dummy names."""
+    if npc_name and not is_internal_npc_name(npc_name):
+        return f"{verb} {npc_name}"
+    return f"Complete [{fallback_quest_name}]"
 
 
 def pluralize_family(word: str) -> str:
@@ -94,7 +135,9 @@ def pluralize_family(word: str) -> str:
 
 def summarize_npcs(npc_names: Iterable[str], hint: str | None = None) -> str | None:
     """Summarize one or more NPC names into a concise 'Kill ...' effort phrase."""
-    uniq = list(dict.fromkeys(n.strip() for n in npc_names if n and n.strip()))
+    uniq = list(dict.fromkeys(
+        n.strip() for n in npc_names if n and n.strip() and not is_internal_npc_name(n)
+    ))
     if not uniq:
         return None
     if len(uniq) == 1:
@@ -107,24 +150,58 @@ def summarize_npcs(npc_names: Iterable[str], hint: str | None = None) -> str | N
         if matches >= 2 and matches * 2 >= len(uniq):
             return f"Kill {plural}"
 
-    # Count non-stop-word tokens across distinct NPC names
+    # Count non-stop-word tokens and contiguous bigrams across distinct NPC names
     wc: Counter[str] = Counter()
     orig: dict[str, str] = {}
+    pos_sum: dict[str, int] = {}
+    pos_cnt: dict[str, int] = {}
+    bigram_wc: Counter[tuple[str, str]] = Counter()
+    bigram_orig: dict[tuple[str, str], tuple[str, str]] = {}
+
     for n in uniq:
+        toks = re.findall(r"[A-Za-z][A-Za-z'-]*", n)
         seen_in_n: set[str] = set()
-        for tok in re.findall(r"[A-Za-z][A-Za-z'-]*", n):
+        seen_bigrams: set[tuple[str, str]] = set()
+        prev_content: tuple[int, str, str] | None = None
+        for idx, tok in enumerate(toks):
             low = tok.lower()
             if low in STOP_WORDS or len(low) <= 2:
+                prev_content = None
                 continue
             if low not in seen_in_n:
                 seen_in_n.add(low)
                 wc[low] += 1
                 orig.setdefault(low, tok)
+            pos_sum[low] = pos_sum.get(low, 0) + idx
+            pos_cnt[low] = pos_cnt.get(low, 0) + 1
+            if prev_content is not None and prev_content[0] == idx - 1:
+                bg = (prev_content[1], low)
+                if bg not in seen_bigrams:
+                    seen_bigrams.add(bg)
+                    bigram_wc[bg] += 1
+                    bigram_orig.setdefault(bg, (prev_content[2], tok))
+            prev_content = (idx, low, tok)
 
     if wc:
-        best_low, cnt = wc.most_common(1)[0]
-        if cnt >= 2 and best_low in SPECIAL_PLURALS:
-            return f"Kill {pluralize_family(orig[best_low])}"
+        max_cnt = wc.most_common(1)[0][1]
+        if max_cnt >= 2:
+            # Prefer a shared contiguous two-word family name (e.g. "Tunnel Rat", "Loch Crocolisk")
+            # over picking its first modifier word ("Tunnel" -> "Kill Tunnels", "Loch" -> "Kill Loches").
+            if bigram_wc:
+                best_bg, bg_cnt = bigram_wc.most_common(1)[0]
+                if bg_cnt == max_cnt and bg_cnt * 2 >= len(uniq):
+                    w1, w2 = bigram_orig[best_bg]
+                    return f"Kill {w1} {pluralize_family(w2)}"
+
+            tied_top = [w for w, c in wc.items() if c == max_cnt]
+            # Break ties in favor of known mob families, then rightmost (head noun) position.
+            tied_top.sort(
+                key=lambda w: (w in SPECIAL_PLURALS, pos_sum[w] / pos_cnt[w]),
+                reverse=True,
+            )
+            best_low = tied_top[0]
+            if best_low in SPECIAL_PLURALS:
+                return f"Kill {pluralize_family(orig[best_low])}"
 
     # Check item/objective hint for a known mob family word (e.g. "Ghoul Fang" -> "Kill Ghouls")
     if hint:
@@ -134,8 +211,11 @@ def summarize_npcs(npc_names: Iterable[str], hint: str | None = None) -> str | N
                 return f"Kill {SPECIAL_PLURALS[low]}"
 
     if wc:
-        best_low, cnt = wc.most_common(1)[0]
-        if cnt >= 2 and cnt * 2 >= len(uniq):
+        max_cnt = wc.most_common(1)[0][1]
+        if max_cnt >= 2 and max_cnt * 2 >= len(uniq):
+            tied_top = [w for w, c in wc.items() if c == max_cnt]
+            tied_top.sort(key=lambda w: pos_sum[w] / pos_cnt[w], reverse=True)
+            best_low = tied_top[0]
             return f"Kill {pluralize_family(orig[best_low])}"
 
     if len(uniq) == 2:
@@ -147,7 +227,9 @@ def summarize_npcs(npc_names: Iterable[str], hint: str | None = None) -> str | N
 
 def summarize_friendly_npcs(npc_names: Iterable[str]) -> str | None:
     """Summarize one or more friendly NPC names into a concise 'Talk to ...' effort phrase."""
-    uniq = list(dict.fromkeys(n.strip() for n in npc_names if n and n.strip()))
+    uniq = list(dict.fromkeys(
+        n.strip() for n in npc_names if n and n.strip() and not is_internal_npc_name(n)
+    ))
     if not uniq:
         return None
     if len(uniq) == 1:
@@ -249,6 +331,13 @@ def combine_effort_labels(labels: Iterable[str]) -> str:
     uniq = list(dict.fromkeys(expanded))
     if not uniq:
         return ""
+    # Drop internal dummy names or generic "Complete [...]" fallbacks when concrete effort labels exist
+    concrete = [
+        u for u in uniq
+        if not is_internal_npc_name(u) and not (u.startswith("Complete [") and u.endswith("]"))
+    ]
+    if concrete:
+        uniq = concrete
     if len(uniq) == 1:
         return uniq[0]
 
